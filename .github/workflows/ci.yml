@@ -1,0 +1,54 @@
+# Builds and tests the app and its packages, and runs the repository's invariant checks.
+# Runs for every pull request, forks included: it needs no secrets.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # The oldest Xcode the README promises; release builds use the newest.
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Build
+        run: swift build
+      # The root package's tests cover the app target only; each local package runs its own.
+      - name: Test the app
+        run: swift test
+      - name: Test Scanner
+        run: swift test --package-path Packages/Scanner
+      - name: Test Visualization
+        run: swift test --package-path Packages/Visualization
+      - name: Test Cleanup
+        run: swift test --package-path Packages/Cleanup
+      # SwiftPM builds a bare executable; this builds the real app bundle from project.yml,
+      # icon and Info.plist included, signed ad hoc since CI holds no certificate.
+      - name: Build the app bundle with Xcode
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -scheme MacManage -destination 'platform=macOS' \
+            CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= OTHER_CODE_SIGN_FLAGS= build
+      - name: Every delete goes through the guarded backend
+        run: Scripts/check-delete-path.sh
+      - name: Views use the shared color palette
+        run: Scripts/check-color-discipline.sh
+      - name: Info.plist and entitlements are release-ready
+        run: Scripts/sign-and-notarize-dryrun.sh

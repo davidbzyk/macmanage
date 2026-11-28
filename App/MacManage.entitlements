@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!--
+      Non-sandboxed Developer ID distribution.
+      Full Disk Access is granted by the user in System Settings (TCC),
+      not via an entitlement. This file intentionally omits:
+
+        - com.apple.security.app-sandbox  (not sandboxed in v1)
+        - com.apple.security.cs.allow-jit (no JIT)
+        - com.apple.security.cs.allow-unsigned-executable-memory (no need)
+        - com.apple.security.cs.disable-library-validation (use system libraries only)
+
+      Hardened Runtime is enabled in build settings (ENABLE_HARDENED_RUNTIME=YES).
+      Notarization is performed by Scripts/sign-and-notarize.sh.
+
+      A future sandboxed App Store variant (deferred to v2 per plan) would add:
+
+        <key>com.apple.security.app-sandbox</key><true/>
+        <key>com.apple.security.files.user-selected.read-write</key><true/>
+        <key>com.apple.security.files.bookmarks.app-scope</key><true/>
+    -->
+</dict>
+</plist>

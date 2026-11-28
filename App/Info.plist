@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>$(PRODUCT_NAME)</string>
+    <key>CFBundleDisplayName</key>
+    <string>MacManage</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.3.0</string>
+    <key>CFBundleVersion</key>
+    <string>5</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 David Bednarczyk. MIT License.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>MacManage reads files on your Desktop to compute folder sizes and identify large or duplicate files.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>MacManage reads files in your Documents folder to compute folder sizes and identify large or duplicate files.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>MacManage reads files in your Downloads folder to compute folder sizes and identify stale downloads and duplicate files.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>MacManage reads files on removable volumes you choose to scan, to compute folder sizes and identify space-consuming items.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>MacManage reads files on network volumes you choose to scan, to compute folder sizes and identify space-consuming items.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <false/>
+    </dict>
+    <key>LSUIElement</key>
+    <false/>
+</dict>
+</plist>

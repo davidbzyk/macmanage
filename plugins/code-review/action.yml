@@ -1,0 +1,65 @@
+name: code-review
+description: Review a pull request with a team of review agents and post the findings.
+inputs:
+  se-api-key:
+    description: >-
+      An SE API key of the admin who saved the plugin's card in Settings, Plugins. The card says
+      which CLI, model and credential review the pull request.
+    required: true
+  api-url:
+    description: The platform API the card is read from.
+    default: https://dev.standardenvs.com/api/ge
+  plugin:
+    description: The plugin whose card is read.
+    default: code-review
+  github-token:
+    description: Token that may write pull request reviews and comments.
+    required: true
+  dry-run:
+    description: Write the review payloads to this folder instead of posting them.
+    default: ""
+  title:
+    description: Heading of the review and the summary comment.
+    default: Custom Code Review
+  bot-login:
+    description: The login reviews are posted as; only its markers count as already posted.
+    default: github-actions[bot]
+  keep-run:
+    description: >-
+      Upload the run folder as an artifact. It holds every command the agents ran and its
+      output, so anyone who can read the repository can read it; off by default.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - name: Let Codex sandbox its commands
+      if: runner.os == 'Linux'
+      shell: bash
+      # Ubuntu 24.04 blocks the unprivileged user namespaces bubblewrap needs ("bwrap: setting up
+      # uid map: Permission denied"), so no reviewer could run a command; allow them on this VM.
+      run: |
+        if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+    - name: Review and post
+      shell: bash
+      env:
+        CR_API_URL: ${{ inputs.api-url }}
+        CR_PLUGIN: ${{ inputs.plugin }}
+        SE_API_KEY: ${{ inputs.se-api-key }}
+        CR_BASE: ${{ github.event.pull_request.base.sha }}
+        CR_HEAD: ${{ github.event.pull_request.head.sha }}
+        CR_REPO: ${{ github.repository }}
+        CR_PR: ${{ github.event.pull_request.number }}
+        CR_DRY_RUN: ${{ inputs.dry-run }}
+        CR_TITLE: ${{ inputs.title }}
+        CR_BOT: ${{ inputs.bot-login }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: bash "$GITHUB_ACTION_PATH/run-review.sh"
+    - name: Keep the run folder
+      if: always() && inputs.keep-run == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: code-review-run
+        path: ${{ runner.temp }}/code-review/runs
+        if-no-files-found: ignore

@@ -1,0 +1,2 @@
+# Python writes bytecode beside the plugins' code when it runs here; none of it is committed.
+__pycache__/

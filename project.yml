@@ -1,0 +1,106 @@
+# XcodeGen project manifest.
+#
+# Bootstrap:
+#   brew install xcodegen
+#   xcodegen generate
+#
+# Produces macmanage.xcodeproj at the repo root. The .xcodeproj is intentionally
+# NOT committed — regenerate from this manifest. See Scripts/README.md.
+
+name: macmanage
+options:
+  bundleIdPrefix: com.davidbednarczyk
+  deploymentTarget:
+    macOS: "14.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+  groupSortPosition: top
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_HARDENED_RUNTIME: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    # Sign with the real Developer ID so the TCC/FDA designated requirement is
+    # anchor-based (team + identifier) and survives rebuilds. Ad-hoc signing pins
+    # FDA grants to a per-build cdhash, silently breaking them on every rebuild
+    # (System Settings shows the toggle ON while tccd denies at runtime).
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Developer ID Application"
+    # Contributors without this certificate: see "Building from source" in README.md.
+    DEVELOPMENT_TEAM: 8QFRX3LKFF
+    OTHER_CODE_SIGN_FLAGS: "--timestamp"
+    GENERATE_INFOPLIST_FILE: NO
+    INFOPLIST_FILE: App/Info.plist
+    CODE_SIGN_ENTITLEMENTS: App/MacManage.entitlements
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+  configs:
+    Release:
+      # Xcode otherwise adds the debug-only get-task-allow entitlement, which notarization rejects.
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+
+packages:
+  Scanner:
+    path: Packages/Scanner
+  Visualization:
+    path: Packages/Visualization
+  Cleanup:
+    path: Packages/Cleanup
+
+targets:
+  MacManage:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: App
+        excludes:
+          - "Tests/**"
+    resources: []
+    dependencies:
+      - package: Scanner
+      - package: Visualization
+      - package: Cleanup
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.davidbednarczyk.macmanage
+        PRODUCT_NAME: MacManage
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_PREVIEWS: YES
+
+  MacManageTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: App/Tests
+    dependencies:
+      - target: MacManage
+      - package: Scanner
+      - package: Visualization
+      - package: Cleanup
+    settings:
+      base:
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MacManage.app/Contents/MacOS/MacManage"
+
+schemes:
+  MacManage:
+    build:
+      targets:
+        MacManage: all
+    test:
+      targets:
+        - MacManageTests
+      gatherCoverageData: true
+    run:
+      executable: MacManage
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

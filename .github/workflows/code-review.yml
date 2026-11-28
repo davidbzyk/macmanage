@@ -1,0 +1,56 @@
+# AI review of the maintainer's pull requests, run by the action in plugins/code-review/.
+# Pull requests from forks are not reviewed here: they get no secrets (see `if:` below).
+name: Code review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    # Drafts wait; forks and Dependabot get no secrets. Dependabot is known by the PR's author,
+    # not the actor (a maintainer reopening its PR is the actor).
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    # A newer push or base change replaces the running review of the same pull request.
+    concurrency:
+      group: code-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # GitHub-hosted, so no pull request ever runs on a machine the maintainer owns.
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The PR head, not GitHub's merge commit: the reviewers read the code being submitted.
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          # The agents can read the checkout; the job token must not sit in .git/config.
+          persist-credentials: false
+      # Same-repository branches get secrets because their authors already have write access.
+      - uses: ./plugins/code-review
+        if: ${{ !startsWith(github.event.pull_request.head.ref, 'bot/') }}
+        with:
+          se-api-key: ${{ secrets.SE_API_KEY }}
+          github-token: ${{ github.token }}
+      # Branches named `bot/` are written by automation, so they are reviewed by the default
+      # branch's copy of the action rather than the copy on the branch itself.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ startsWith(github.event.pull_request.head.ref, 'bot/') }}
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            plugins/code-review
+          path: .review-tool
+      - uses: ./.review-tool/plugins/code-review
+        if: ${{ startsWith(github.event.pull_request.head.ref, 'bot/') }}
+        with:
+          se-api-key: ${{ secrets.SE_API_KEY }}
+          github-token: ${{ github.token }}
