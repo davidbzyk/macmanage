@@ -52,16 +52,23 @@ public final class ScanSession {
     public var lastTrashSummary: TrashSummary?
 
     /// Cached target-level aggregates across `activeDeletes`, recomputed only when target
-    /// membership or target completion changes (never on every `.progress` tick or HUD read).
+    /// membership or estimation changes and updated in O(1) on `.itemFinished` whenever active
+    /// batches have no shadowed/duplicate target paths.
     private struct TargetTotals {
-        let totalTargets: Int
-        let completedTargets: Int
-        let estimatedEntries: Int
-        let hasUnreadable: Bool
-        let totalBytes: Int64
-        let freedBytes: Int64
-        let singleTargetName: String?
+        var totalTargets: Int
+        var completedTargets: Int
+        var estimatedEntries: Int
+        var unreadableTargetCount: Int
+        var hasEstimating: Bool
+        var totalBytes: Int64
+        var freedBytes: Int64
+        var singleTargetName: String?
         let earliestStart: Date
+        /// True when multiple active batches contain overlapping/duplicate target paths and
+        /// require full recomputation instead of O(1) incremental completion updates.
+        var hasCrossBatchOverlap: Bool
+
+        var hasUnreadable: Bool { hasEstimating || unreadableTargetCount > 0 }
     }
 
     /// Active delete batches keyed by operation ID so overlapping deletes compose cleanly.
@@ -220,6 +227,9 @@ public final class ScanSession {
                 guard index >= 0 && index < targets.count else { continue }
                 let target = targets[index]
                 if var active = activeDeletes[opID], index < active.targets.count {
+                    let previous = active.targets[index]
+                    var droppedEstimate = 0
+                    var droppedUnreadable = false
                     active.targets[index].isCompleted = true
                     active.targets[index].succeeded = outcome.isSuccess
                     if !outcome.isSuccess,
@@ -228,12 +238,32 @@ public final class ScanSession {
                     {
                         // Zero entries were deleted for an immediately refused/missing target, so
                         // drop its entries from the remaining estimate.
+                        droppedEstimate = previous.estimatedEntries
+                        droppedUnreadable = previous.hasUnreadable
                         active.targets[index].estimatedEntries = 0
                         active.targets[index].hasUnreadable = false
                     }
                     active.updatedAt = Date()
                     activeDeletes[opID] = active
-                    recomputeTargetTotalsAndProgress()
+
+                    if var totals = cachedTargetTotals, !totals.hasCrossBatchOverlap {
+                        if !previous.isCompleted {
+                            totals.completedTargets += 1
+                        }
+                        if outcome.isSuccess && !previous.succeeded {
+                            totals.freedBytes += previous.allocatedSize
+                        }
+                        if droppedEstimate > 0 {
+                            totals.estimatedEntries = max(0, totals.estimatedEntries - droppedEstimate)
+                        }
+                        if droppedUnreadable {
+                            totals.unreadableTargetCount = max(0, totals.unreadableTargetCount - 1)
+                        }
+                        cachedTargetTotals = totals
+                        refreshDynamicProgress()
+                    } else {
+                        recomputeTargetTotalsAndProgress()
+                    }
                 }
                 if outcome.isSuccess {
                     if self.snapshot?.generation == snapshotGeneration {
@@ -275,9 +305,11 @@ public final class ScanSession {
 
         let ops = activeDeletes.values
         var uniqueByPath: [String: ActiveTarget] = [:]
+        var hasCrossBatchOverlap = false
         for op in ops {
             for target in op.targets {
                 if let existing = uniqueByPath[target.standardizedPath] {
+                    hasCrossBatchOverlap = true
                     if existing.isCompleted && (!target.isCompleted || (!existing.succeeded && target.succeeded)) {
                         uniqueByPath[target.standardizedPath] = target
                     }
@@ -296,7 +328,8 @@ public final class ScanSession {
         var totalTargets = 0
         var completedTargets = 0
         var estimatedEntries = 0
-        var anyUnreadable = ops.contains { $0.isEstimating }
+        var unreadableTargetCount = 0
+        let hasEstimating = ops.contains { $0.isEstimating }
         var totalBytes: Int64 = 0
         var freedBytes: Int64 = 0
         var singleTargetName: String?
@@ -310,7 +343,7 @@ public final class ScanSession {
             totalTargets += 1
             if top.isCompleted { completedTargets += 1 }
             estimatedEntries += top.estimatedEntries
-            if top.hasUnreadable { anyUnreadable = true }
+            if top.hasUnreadable { unreadableTargetCount += 1 }
             totalBytes += top.allocatedSize
             if top.succeeded {
                 freedBytes += top.allocatedSize
@@ -322,6 +355,7 @@ public final class ScanSession {
 
         for entry in keyed {
             if let top = currentTop, entry.key.utf8.starts(with: top.key.utf8) {
+                hasCrossBatchOverlap = true
                 if !top.target.succeeded && entry.target.succeeded {
                     if let prevKey = lastSucceededDescendantKey,
                        entry.key.utf8.starts(with: prevKey.utf8)
@@ -345,11 +379,13 @@ public final class ScanSession {
             totalTargets: totalTargets,
             completedTargets: completedTargets,
             estimatedEntries: estimatedEntries,
-            hasUnreadable: anyUnreadable,
+            unreadableTargetCount: unreadableTargetCount,
+            hasEstimating: hasEstimating,
             totalBytes: totalBytes,
             freedBytes: freedBytes,
             singleTargetName: singleTargetName,
-            earliestStart: earliestStart
+            earliestStart: earliestStart,
+            hasCrossBatchOverlap: hasCrossBatchOverlap
         )
         refreshDynamicProgress()
     }

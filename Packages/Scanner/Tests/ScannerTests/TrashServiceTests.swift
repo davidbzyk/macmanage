@@ -543,6 +543,44 @@ struct LiveDeleteBackendTests {
         #expect(reason == .permissionDenied)
         #expect(FileManager.default.fileExists(atPath: roDir.path))
     }
+
+    @Test("Renaming an open target directory mid-delete aborts further unlinks and fails cleanly")
+    func renameTargetMidDeleteAborts() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("target")
+        let moved = root.appendingPathComponent("moved_away")
+        for d in 0..<20 {
+            for f in 0..<20 {
+                try write(target.appendingPathComponent("sub_\(d)/file_\(f).txt"))
+            }
+        }
+
+        let didMove = OSAllocatedUnfairLock(initialState: false)
+        let outcomes = LiveDeleteBackend(workerCount: 1, progressIntervalMillis: 0).trashBatch(
+            [target],
+            onProgress: { _ in
+                let shouldMove = didMove.withLock { movedAlready -> Bool in
+                    if movedAlready { return false }
+                    movedAlready = true
+                    return true
+                }
+                if shouldMove {
+                    _ = rename(target.path, moved.path)
+                }
+            },
+            onItemFinished: { _, _ in }
+        )
+
+        #expect(didMove.withLock { $0 })
+        #expect(outcomes.count == 1)
+        guard case .failure(let reason, _) = outcomes[0].result else {
+            Issue.record("expected failure after target was renamed mid-delete")
+            return
+        }
+        #expect(reason == .permissionDenied)
+        #expect(FileManager.default.fileExists(atPath: moved.path))
+    }
 }
 
 // MARK: - Helpers

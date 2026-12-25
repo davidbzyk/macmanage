@@ -7,9 +7,11 @@ import os
 ///
 /// Compared to pathname-based `removefile(3)`:
 /// - Anchors every target to verified parent and root directory descriptors (`F_GETPATH` checked
-///   against `refusal(forPath:home:)`) and performs all child opens, unlinks, and directory
-///   removals relative to those descriptors with `O_NOFOLLOW`, closing ancestor-symlink TOCTOU
-///   races and supporting paths longer than `PATH_MAX` without `chdir`.
+///   against `refusal(forPath:home:)`, requiring top-level targets to fit within Darwin's
+///   `MAXPATHLEN`), re-verifies target anchoring during traversal so a concurrent rename cannot
+///   redirect deletion into a protected location, and performs all child opens, unlinks, and
+///   directory removals relative to those descriptors with raw entry bytes and `O_NOFOLLOW`
+///   (supporting arbitrarily deep descendant paths longer than `PATH_MAX` without `chdir`).
 /// - Refuses mount-point targets (by comparing target and parent device/inode identity) and
 ///   never crosses nested mount points during traversal.
 /// - Avoids `lstat` per file by using `dirent.d_type` (falling back to `fstatat` only on
@@ -174,21 +176,28 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         let index: Int
         let url: URL
         let path: String
-        let leafName: String
+        /// NUL-terminated raw POSIX bytes of the target's leaf entry inside `parentFD`.
+        let rawLeafName: [CChar]
         let rootDev: dev_t
         let rootIno: ino_t
-        /// Verified descriptor of the target's parent directory; used to remove `leafName`.
+        /// Verified descriptor of the target's parent directory; used to verify and remove `rawLeafName`.
         var parentFD: Int32
         /// Verified descriptor of the target directory itself; anchors all relative `openat` calls.
         var rootFD: Int32
+        /// Set when target revalidation detects the target was moved or escaped its verified location.
+        let aborted = OSAllocatedUnfairLock(initialState: false)
         /// First non-ENOENT errno encountered inside this folder, guarded by `condition`.
         var firstError: Int32?
+
+        var isAborted: Bool {
+            aborted.withLock { $0 }
+        }
 
         init(
             index: Int,
             url: URL,
             path: String,
-            leafName: String,
+            rawLeafName: [CChar],
             parentFD: Int32,
             rootFD: Int32,
             rootDev: dev_t,
@@ -197,7 +206,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             self.index = index
             self.url = url
             self.path = path
-            self.leafName = leafName
+            self.rawLeafName = rawLeafName
             self.parentFD = parentFD
             self.rootFD = rootFD
             self.rootDev = rootDev
@@ -233,8 +242,8 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         /// Display-only path used for progress reporting; never passed to filesystem syscalls.
         let path: String
         let parent: DirNode?
-        /// Entry name inside `parent` (empty for the target's root node).
-        let name: String
+        /// NUL-terminated raw POSIX entry bytes inside `parent` (empty for the target's root node).
+        let rawName: [CChar]
         /// Unfinished child directories + unfinished unlink chunks, guarded by `condition`.
         var remainingWork: Int32 = 0
         /// Duplicated directory FD shared across parallel unlink chunks of a giant flat folder.
@@ -247,11 +256,11 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         /// Entries removed during the current bounded pass, guarded by `condition`.
         var batchRemoved: Int = 0
 
-        init(target: TargetState, path: String, parent: DirNode?, name: String) {
+        init(target: TargetState, path: String, parent: DirNode?, rawName: [CChar]) {
             self.target = target
             self.path = path
             self.parent = parent
-            self.name = name
+            self.rawName = rawName
         }
 
         func closeSharedFD() {
@@ -367,7 +376,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                     ))
                     remainingStart = index + 1
                 case .directory(let target):
-                    let rootNode = DirNode(target: target, path: target.path, parent: nil, name: "")
+                    let rootNode = DirNode(target: target, path: target.path, parent: nil, rawName: [])
                     initialDirNode = rootNode
                     activeDirTargets = 1
                     openTargets[ObjectIdentifier(target)] = target
@@ -420,7 +429,6 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
     private func openOrDeleteTarget(_ spec: TargetSpec) -> PreparedTarget {
         let stdURL = spec.url.standardizedFileURL
         let path = stdURL.path
-        let parentPath = stdURL.deletingLastPathComponent().path
         let leafName = stdURL.lastPathComponent
 
         if let reason = LiveDeleteBackend.refusal(forPath: path, home: home) {
@@ -431,7 +439,9 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             )
         }
 
-        guard !leafName.isEmpty, leafName != "/", leafName != ".", leafName != ".." else {
+        guard !leafName.isEmpty, leafName != "/", leafName != ".", leafName != "..",
+              let (rawParentPath, rawLeafName) = Self.splitRawPath(for: stdURL)
+        else {
             return .finished(
                 outcome: TrashOutcome(
                     originalURL: spec.url,
@@ -442,7 +452,9 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             )
         }
 
-        let parentFD = Self.openParentDirectory(parentPath)
+        let parentFD = rawParentPath.withUnsafeBufferPointer { buf in
+            open(buf.baseAddress!, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        }
         guard parentFD >= 0 else {
             return .finished(
                 outcome: LiveDeleteBackend.failure(spec.url, errno, isFolder: false),
@@ -472,7 +484,10 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         }
 
         var entryStat = stat()
-        guard fstatat(parentFD, leafName, &entryStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+        let statOK = rawLeafName.withUnsafeBufferPointer { buf in
+            fstatat(parentFD, buf.baseAddress!, &entryStat, AT_SYMLINK_NOFOLLOW) == 0
+        }
+        guard statOK else {
             let code = errno
             close(parentFD)
             return .finished(
@@ -484,7 +499,9 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
 
         let isFolder = (entryStat.st_mode & S_IFMT) == S_IFDIR
         if !isFolder {
-            let removed = unlinkat(parentFD, leafName, 0) == 0
+            let removed = rawLeafName.withUnsafeBufferPointer { buf in
+                unlinkat(parentFD, buf.baseAddress!, 0) == 0
+            }
             let code = removed ? 0 : errno
             close(parentFD)
             let outcome: TrashOutcome = removed
@@ -495,7 +512,9 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
 
         // Open the directory relative to the verified parentFD with O_NOFOLLOW so a concurrent
         // symlink replacement cannot redirect deletion outside the verified directory.
-        let rootFD = openat(parentFD, leafName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let rootFD = rawLeafName.withUnsafeBufferPointer { buf in
+            openat(parentFD, buf.baseAddress!, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
         guard rootFD >= 0 else {
             let code = errno
             close(parentFD)
@@ -564,7 +583,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             index: spec.index,
             url: spec.url,
             path: path,
-            leafName: leafName,
+            rawLeafName: rawLeafName,
             parentFD: parentFD,
             rootFD: rootFD,
             rootDev: rootStat.st_dev,
@@ -641,7 +660,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             openTargets[ObjectIdentifier(target)] = target
             condition.unlock()
 
-            let rootNode = DirNode(target: target, path: target.path, parent: nil, name: "")
+            let rootNode = DirNode(target: target, path: target.path, parent: nil, rawName: [])
             processDirectory(rootNode, nameBuf: &nameBuf, nameOffsets: &nameOffsets)
         }
     }
@@ -658,7 +677,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         nameBuf.removeAll(keepingCapacity: true)
         nameOffsets.removeAll(keepingCapacity: true)
 
-        let fd = Self.openRelativeDirectory(node)
+        let fd = openRelativeDirectory(node)
         guard fd >= 0 else {
             let code = errno
             if code != EXDEV {
@@ -702,12 +721,13 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                             && (est.st_mode & S_IFMT) == S_IFDIR
                     }
                     if isDir {
-                        let name = String(cString: cstr)
+                        let rawName = Array(UnsafeBufferPointer(start: cstr, count: namlen + 1))
+                        let displayName = String(cString: cstr)
                         childNodes.append(DirNode(
                             target: node.target,
-                            path: Self.join(node.path, name),
+                            path: Self.join(node.path, displayName),
                             parent: node,
-                            name: name
+                            rawName: rawName
                         ))
                     } else {
                         nameOffsets.append(nameBuf.count)
@@ -725,6 +745,18 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             closedir(dir)
             signalCancellation()
             return
+        }
+
+        // Re-verify the target is still anchored at its validated location before destructive unlinks.
+        if !nameOffsets.isEmpty || !childNodes.isEmpty {
+            let anchorErr = verifyTargetAnchored(node.target)
+            if anchorErr != 0 {
+                closedir(dir)
+                recordSubError(anchorErr, on: node.target)
+                finishDirectory(node)
+                completePendingItem()
+                return
+            }
         }
 
         // Giant flat directory: if an FD slot is free, dup(fd) and hand chunks to the worker pool.
@@ -763,6 +795,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         var totalRemovedInline = 0
         var localFirstError: Int32?
         var cancelledDuringUnlink = false
+        var abortedDuringUnlink = false
         nameBuf.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             for (idx, offset) in nameOffsets.enumerated() {
@@ -777,6 +810,12 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                         flushProgress(removed: localRemoved, error: localFirstError, target: node.target, currentPath: node.path)
                         localRemoved = 0
                         localFirstError = nil
+                        let anchorErr = verifyTargetAnchored(node.target)
+                        if anchorErr != 0 {
+                            localFirstError = anchorErr
+                            abortedDuringUnlink = true
+                            break
+                        }
                     }
                 } else {
                     let code = errno
@@ -795,6 +834,12 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
 
         if localRemoved > 0 || localFirstError != nil {
             flushProgress(removed: localRemoved, error: localFirstError, target: node.target, currentPath: node.path)
+        }
+
+        if abortedDuringUnlink {
+            finishDirectory(node)
+            completePendingItem()
+            return
         }
 
         if childNodes.isEmpty {
@@ -829,19 +874,25 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         var localRemoved = 0
         var localFirstError: Int32?
         var cancelledDuringChunk = false
-        buffer.names.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            for (step, i) in range.enumerated() {
-                if (step & 63) == 0 && isCancelled() {
-                    cancelledDuringChunk = true
-                    break
-                }
-                if unlinkat(fd, base + buffer.offsets[i], 0) == 0 {
-                    localRemoved += 1
-                } else {
-                    let code = errno
-                    if code != ENOENT && localFirstError == nil {
-                        localFirstError = code
+
+        let anchorErr = verifyTargetAnchored(node.target)
+        if anchorErr != 0 {
+            localFirstError = anchorErr
+        } else {
+            buffer.names.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                for (step, i) in range.enumerated() {
+                    if (step & 63) == 0 && isCancelled() {
+                        cancelledDuringChunk = true
+                        break
+                    }
+                    if unlinkat(fd, base + buffer.offsets[i], 0) == 0 {
+                        localRemoved += 1
+                    } else {
+                        let code = errno
+                        if code != ENOENT && localFirstError == nil {
+                            localFirstError = code
+                        }
                     }
                 }
             }
@@ -878,7 +929,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         condition.lock()
         node.remainingWork -= 1
         if node.remainingWork == 0 {
-            if node.needsRescan && node.batchRemoved > 0 && !isCancelled() {
+            if node.needsRescan && node.batchRemoved > 0 && !node.target.isAborted && !isCancelled() {
                 node.needsRescan = false
                 node.batchRemoved = 0
                 dirQueue.append(.directory(node))
@@ -905,11 +956,21 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                 signalCancellation()
                 return
             }
-            let removed = Self.removeEmptyDirectory(cur) == 0
-            let err: Int32? = removed ? nil : errno
+            let removed: Bool
+            let err: Int32?
+            if cur.target.isAborted {
+                if cur.parent == nil {
+                    cur.target.closeDescriptors()
+                }
+                removed = false
+                err = EPERM
+            } else {
+                removed = removeEmptyDirectory(cur) == 0
+                err = removed ? nil : errno
+            }
 
             if cur.parent == nil {
-                // Top-level target folder is done; its descriptors are closed by removeEmptyDirectory.
+                // Top-level target folder is done; its descriptors are closed by removeEmptyDirectory/abort.
                 let outcome: TrashOutcome
                 let update: TrashProgressUpdate
                 condition.lock()
@@ -944,7 +1005,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                 }
                 parent.remainingWork -= 1
                 if parent.remainingWork == 0 {
-                    if parent.needsRescan && parent.batchRemoved > 0 && !isCancelled() {
+                    if parent.needsRescan && parent.batchRemoved > 0 && !cur.target.isAborted && !isCancelled() {
                         parent.needsRescan = false
                         parent.batchRemoved = 0
                         dirQueue.append(.directory(parent))
@@ -1084,29 +1145,38 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
 
     // MARK: - Descriptor-Anchored Filesystem Primitives
 
-    /// Opens `parentPath`, falling back to component-by-component `openat` from `/` when
-    /// `parentPath` exceeds `PATH_MAX`. The caller validates the returned FD via `F_GETPATH`.
-    private static func openParentDirectory(_ parentPath: String) -> Int32 {
-        let direct = open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        if direct >= 0 || errno != ENAMETOOLONG {
-            return direct
-        }
-        var curFD = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard curFD >= 0 else { return -1 }
-        for component in parentPath.split(separator: "/").map(String.init) {
-            let next = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            let saved = errno
-            close(curFD)
-            guard next >= 0 else {
-                errno = saved
-                return -1
+    /// Extracts NUL-terminated raw POSIX parent and leaf byte buffers from `url` without
+    /// lossy UTF-8 re-encoding.
+    private static func splitRawPath(for url: URL) -> (parent: [CChar], leaf: [CChar])? {
+        url.withUnsafeFileSystemRepresentation { ptr in
+            guard let ptr else { return nil }
+            var len = strlen(ptr)
+            guard len > 0 else { return nil }
+            let slash = CChar(0x2F)
+            while len > 1 && ptr[len - 1] == slash {
+                len -= 1
             }
-            curFD = next
+            guard len > 1 else { return nil }
+            var lastSlash = len - 1
+            while lastSlash > 0 && ptr[lastSlash] != slash {
+                lastSlash -= 1
+            }
+            guard ptr[lastSlash] == slash else { return nil }
+            let leafStart = lastSlash + 1
+            let leafLen = len - leafStart
+            guard leafLen > 0 else { return nil }
+
+            let parentLen = lastSlash == 0 ? 1 : lastSlash
+            var parent = [CChar](repeating: 0, count: parentLen + 1)
+            for i in 0..<parentLen { parent[i] = ptr[i] }
+            var leaf = [CChar](repeating: 0, count: leafLen + 1)
+            for i in 0..<leafLen { leaf[i] = ptr[leafStart + i] }
+            return (parent, leaf)
         }
-        return curFD
     }
 
-    /// Returns the kernel's canonical path for an already-open directory descriptor via `F_GETPATH`.
+    /// Returns the kernel's canonical path for an already-open directory descriptor via `F_GETPATH`
+    /// (bounded by Darwin's `MAXPATHLEN`; top-level targets exceeding that limit fail closed).
     private static func canonicalPath(ofFD fd: Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return nil }
@@ -1116,29 +1186,66 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         }
     }
 
-    /// Opens `node` strictly relative to its target's anchored `rootFD`, using `O_NOFOLLOW` and
-    /// verifying same-device identity on every hop. Sets `errno = EXDEV` if a nested mount point
-    /// is encountered.
-    private static func openRelativeDirectory(_ node: DirNode) -> Int32 {
-        let rootFD = node.target.rootFD
-        guard rootFD >= 0 else {
-            errno = EBADF
+    /// Verifies that `target.rootFD` is still linked at `(target.parentFD, target.rawLeafName)`
+    /// with its original `(rootDev, rootIno)` identity and that its current canonical path still
+    /// passes `refusal(forPath:home:)`. Returns `0` when valid, or an `errno` value (marking
+    /// `target.aborted`) if another process renamed or moved the target during traversal.
+    private func verifyTargetAnchored(_ target: TargetState) -> Int32 {
+        if target.isAborted { return EPERM }
+        let parentFD = target.parentFD
+        let rootFD = target.rootFD
+        guard parentFD >= 0, rootFD >= 0 else {
+            target.aborted.withLock { $0 = true }
+            return EBADF
+        }
+
+        var verifyStat = stat()
+        let statOK = target.rawLeafName.withUnsafeBufferPointer { buf in
+            fstatat(parentFD, buf.baseAddress!, &verifyStat, AT_SYMLINK_NOFOLLOW) == 0
+        }
+        guard statOK,
+              verifyStat.st_dev == target.rootDev,
+              verifyStat.st_ino == target.rootIno
+        else {
+            target.aborted.withLock { $0 = true }
+            return EPERM
+        }
+
+        guard let canonicalRoot = Self.canonicalPath(ofFD: rootFD),
+              LiveDeleteBackend.refusal(forPath: canonicalRoot, home: home) == nil
+        else {
+            target.aborted.withLock { $0 = true }
+            return EPERM
+        }
+        return 0
+    }
+
+    /// Opens `node` strictly relative to its target's anchored `rootFD`, re-verifying target
+    /// containment, using raw entry bytes with `O_NOFOLLOW`, and verifying same-device identity
+    /// on every hop. Sets `errno = EXDEV` if a nested mount point is encountered.
+    private func openRelativeDirectory(_ node: DirNode) -> Int32 {
+        let anchorErr = verifyTargetAnchored(node.target)
+        guard anchorErr == 0 else {
+            errno = anchorErr
             return -1
         }
+        let rootFD = node.target.rootFD
         if node.parent == nil {
             // Fresh open file description on the exact anchored root vnode for `fdopendir`.
             return openat(rootFD, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         }
-        var components: [String] = []
+        var rawComponents: [[CChar]] = []
         var cursor = node
         while let parent = cursor.parent {
-            components.append(cursor.name)
+            rawComponents.append(cursor.rawName)
             cursor = parent
         }
         var curFD = rootFD
         var ownsCurFD = false
-        for component in components.reversed() {
-            let next = openat(curFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        for rawComponent in rawComponents.reversed() {
+            let next = rawComponent.withUnsafeBufferPointer { buf in
+                openat(curFD, buf.baseAddress!, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
             let saved = errno
             if ownsCurFD { close(curFD) }
             guard next >= 0 else {
@@ -1164,35 +1271,28 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
     }
 
     /// Removes an empty directory strictly through verified parent descriptors (`unlinkat` with
-    /// `AT_REMOVEDIR`), never reconstructing full paths.
-    private static func removeEmptyDirectory(_ node: DirNode) -> Int32 {
+    /// `AT_REMOVEDIR`) and raw entry bytes, never reconstructing full paths.
+    private func removeEmptyDirectory(_ node: DirNode) -> Int32 {
         guard let parent = node.parent else {
-            // Top-level target root: close rootFD, verify leaf identity on parentFD, unlinkat, close parentFD.
+            // Top-level target root: re-verify anchor, close rootFD, unlinkat on parentFD, close parentFD.
             let target = node.target
+            let anchorErr = verifyTargetAnchored(target)
             if target.rootFD >= 0 {
                 close(target.rootFD)
                 target.rootFD = -1
             }
             let parentFD = target.parentFD
-            guard parentFD >= 0 else {
-                errno = EBADF
+            guard anchorErr == 0, parentFD >= 0 else {
+                if parentFD >= 0 {
+                    close(parentFD)
+                    target.parentFD = -1
+                }
+                errno = anchorErr != 0 ? anchorErr : EBADF
                 return -1
             }
-            var verifyStat = stat()
-            guard fstatat(parentFD, target.leafName, &verifyStat, AT_SYMLINK_NOFOLLOW) == 0 else {
-                let saved = errno
-                close(parentFD)
-                target.parentFD = -1
-                errno = saved
-                return -1
+            let result = target.rawLeafName.withUnsafeBufferPointer { buf in
+                unlinkat(parentFD, buf.baseAddress!, AT_REMOVEDIR)
             }
-            guard verifyStat.st_dev == target.rootDev && verifyStat.st_ino == target.rootIno else {
-                close(parentFD)
-                target.parentFD = -1
-                errno = EPERM
-                return -1
-            }
-            let result = unlinkat(parentFD, target.leafName, AT_REMOVEDIR)
             let saved = errno
             close(parentFD)
             target.parentFD = -1
@@ -1201,16 +1301,21 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         }
 
         if parent.parent == nil {
-            guard node.target.rootFD >= 0 else {
-                errno = EBADF
+            let anchorErr = verifyTargetAnchored(node.target)
+            guard anchorErr == 0 else {
+                errno = anchorErr
                 return -1
             }
-            return unlinkat(node.target.rootFD, node.name, AT_REMOVEDIR)
+            return node.rawName.withUnsafeBufferPointer { buf in
+                unlinkat(node.target.rootFD, buf.baseAddress!, AT_REMOVEDIR)
+            }
         }
 
         let parentFD = openRelativeDirectory(parent)
         guard parentFD >= 0 else { return -1 }
-        let result = unlinkat(parentFD, node.name, AT_REMOVEDIR)
+        let result = node.rawName.withUnsafeBufferPointer { buf in
+            unlinkat(parentFD, buf.baseAddress!, AT_REMOVEDIR)
+        }
         let saved = errno
         close(parentFD)
         errno = saved

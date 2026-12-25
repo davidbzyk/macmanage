@@ -326,6 +326,61 @@ struct ScanSessionTrashTests {
         #expect(session.lastTrashSummary == nil)
         #expect(backend.wasCancelled.withLock { $0 })
     }
+
+    @Test("Incremental completion drops refused target estimates and unreadable flags in O(1)")
+    func incrementalCompletionDropsRefusedUnreadableTarget() async {
+        let store = TreeStore()
+        store.rootPath = "/Users/test/worktrees"
+        let root = store.appendRecord(NodeRecord(
+            parentRef: .invalid, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("worktrees"), allocatedSize: 3_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let refusedDir = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("protected"), allocatedSize: 1_000, mtime: 0,
+            flags: NodeFlags.isDirectory | NodeFlags.isUnreadable
+        ))
+        let okDir = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("ok"), allocatedSize: 2_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let okFile = store.appendRecord(NodeRecord(
+            parentRef: okDir, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("a.bin"), allocatedSize: 2_000, mtime: 0, flags: 0
+        ))
+        store.mutateRecord(at: root) { $0.firstChildRef = refusedDir }
+        store.mutateRecord(at: refusedDir) { $0.nextSiblingRef = okDir }
+        store.mutateRecord(at: okDir) { $0.firstChildRef = okFile }
+
+        let midReached = DispatchSemaphore(value: 0)
+        let releaseGate = DispatchSemaphore(value: 0)
+        let backend = RefusedFirstGatedBackend(midPointReached: midReached, releaseGate: releaseGate)
+        let session = ScanSession(trashService: TrashService(backend: backend))
+        session.snapshot = store.freeze()
+
+        let task = Task { await session.trash([refusedDir, okDir]) }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async { midReached.wait(); cont.resume() }
+        }
+        for _ in 0..<20 {
+            if session.deleteProgress?.completedTargets == 1 { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        // After `refusedDir` fails with `.refused`, its 1 entry and unreadable flag are dropped,
+        // leaving only `okDir`'s 2 entries (`ok` + `a.bin`) and determinate progress.
+        let mid = session.deleteProgress
+        #expect(mid?.completedTargets == 1)
+        #expect(mid?.estimatedEntries == 2)
+        #expect(mid?.hasUnreadable == false)
+        #expect(mid?.freedBytes == 0)
+
+        releaseGate.signal()
+        await task.value
+        #expect(session.lastTrashSummary?.successCount == 1)
+        #expect(session.lastTrashSummary?.failureCount == 1)
+        #expect(session.lastTrashSummary?.freedBytes == 2_000)
+    }
 }
 
 @Suite("DeleteProgress — fraction, percent, rate, and display path")
@@ -471,5 +526,48 @@ private final class PerPathGatedBackend: TrashBackend, @unchecked Sendable {
             pair.release.wait()
         }
         return TrashOutcome(originalURL: url, result: .success)
+    }
+}
+
+/// Test backend that refuses target 0, pauses on `releaseGate`, then succeeds on remaining targets.
+private final class RefusedFirstGatedBackend: TrashBackend, @unchecked Sendable {
+    let midPointReached: DispatchSemaphore
+    let releaseGate: DispatchSemaphore
+
+    init(midPointReached: DispatchSemaphore, releaseGate: DispatchSemaphore) {
+        self.midPointReached = midPointReached
+        self.releaseGate = releaseGate
+    }
+
+    func trash(_ url: URL) -> TrashOutcome {
+        TrashOutcome(originalURL: url, result: .success)
+    }
+
+    func trashBatch(
+        _ urls: [URL],
+        isCancelled: @escaping @Sendable () -> Bool,
+        onProgress: @escaping @Sendable (TrashProgressUpdate) -> Void,
+        onItemFinished: @escaping @Sendable (Int, TrashOutcome) -> Void
+    ) -> [TrashOutcome] {
+        var outcomes: [TrashOutcome] = []
+        for (index, url) in urls.enumerated() {
+            if isCancelled() { break }
+            if index == 1 {
+                midPointReached.signal()
+                releaseGate.wait()
+            }
+            let outcome: TrashOutcome = index == 0
+                ? TrashOutcome(originalURL: url, result: .failure(reason: .refused, localizedDescription: "refused"))
+                : TrashOutcome(originalURL: url, result: .success)
+            outcomes.append(outcome)
+            onItemFinished(index, outcome)
+            onProgress(TrashProgressUpdate(
+                entriesRemoved: index == 0 ? 0 : 2,
+                completedTargets: index + 1,
+                totalTargets: urls.count,
+                currentPath: url.path
+            ))
+        }
+        return outcomes
     }
 }

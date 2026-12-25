@@ -16,8 +16,7 @@ BACKEND="Packages/Scanner/Sources/Scanner/LiveDeleteBackend.swift"
 violations=$(
   grep -rnE --include="*.swift" \
     -e 'removeItem\(at(Path)?:' \
-    -e '(^|[^A-Za-z0-9_.])((Darwin|Glibc)\.)?(removefile|unlink|unlinkat|rmdir)\(' \
-    -e '(^|[^A-Za-z0-9_.])(Darwin|Glibc)\.remove\(' \
+    -e '(^|[^A-Za-z0-9_.])((Darwin|Glibc)\.)?(remove|removefile|unlink|unlinkat|rmdir)\(' \
     -e 'trashItem\(' \
     "$REPO_ROOT/App" "$REPO_ROOT/Packages/Scanner/Sources" \
     "$REPO_ROOT/Packages/Visualization/Sources" "$REPO_ROOT/Packages/Cleanup/Sources" \
