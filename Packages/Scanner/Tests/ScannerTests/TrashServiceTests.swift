@@ -104,11 +104,8 @@ struct TrashServiceTests {
         // Breaking out of `for await` drops the stream iterator and fires `onTermination` before
         // we release the backend thread to check `isCancelled()`.
         release.signal()
-
-        // Wait briefly for the backend thread to finish observing cancellation.
-        for _ in 0..<40 {
-            if backend.done.withLock({ $0 }) { break }
-            try? await Task.sleep(for: .milliseconds(5))
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async { backend.finished.wait(); cont.resume() }
         }
 
         #expect(finishedItems == [0])
@@ -583,9 +580,9 @@ final class MockTrashBackend: TrashBackend, @unchecked Sendable {
 private final class GatedCancelBackend: TrashBackend, @unchecked Sendable {
     let started: DispatchSemaphore
     let release: DispatchSemaphore
+    let finished = DispatchSemaphore(value: 0)
     let observedCancellation = OSAllocatedUnfairLock(initialState: false)
     let processedURLs = OSAllocatedUnfairLock(initialState: [URL]())
-    let done = OSAllocatedUnfairLock(initialState: false)
 
     init(started: DispatchSemaphore, release: DispatchSemaphore) {
         self.started = started
@@ -602,7 +599,7 @@ private final class GatedCancelBackend: TrashBackend, @unchecked Sendable {
         onProgress: @escaping @Sendable (TrashProgressUpdate) -> Void,
         onItemFinished: @escaping @Sendable (Int, TrashOutcome) -> Void
     ) -> [TrashOutcome] {
-        defer { done.withLock { $0 = true } }
+        defer { finished.signal() }
         var outcomes: [TrashOutcome] = []
         for (index, url) in urls.enumerated() {
             if isCancelled() {

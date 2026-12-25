@@ -308,16 +308,19 @@ struct ScanSessionTrashTests {
         await withCheckedContinuation { cont in
             DispatchQueue.global().async { midPointReached.wait(); cont.resume() }
         }
-        // Let the task drain item 0 and suspend in `for await` before cancelling so `onTermination`
-        // fires deterministically prior to releasing the backend gate.
+        // Let the task drain item 0 so we verify partial completion doesn't trigger a summary.
         for _ in 0..<20 {
             if session.trashedRefs.contains(a) { break }
             try? await Task.sleep(for: .milliseconds(5))
         }
+        // Cancel and await `task` BEFORE signaling `gate` so `AsyncStream.onTermination` is
+        // guaranteed to have flipped `isCancelled` before the backend thread resumes.
         task.cancel()
-        await Task.yield()
-        gate.signal()
         await task.value
+        gate.signal()
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async { backend.finished.wait(); cont.resume() }
+        }
 
         #expect(session.deleteProgress == nil)
         #expect(session.lastTrashSummary == nil)
@@ -400,6 +403,7 @@ private final class GatedProgressBackend: TrashBackend, @unchecked Sendable {
     let midpointEntries: Int
     let midPointReached: DispatchSemaphore
     let releaseGate: DispatchSemaphore
+    let finished = DispatchSemaphore(value: 0)
     let wasCancelled = OSAllocatedUnfairLock(initialState: false)
 
     init(midpointEntries: Int, midPointReached: DispatchSemaphore, releaseGate: DispatchSemaphore) {
@@ -418,6 +422,7 @@ private final class GatedProgressBackend: TrashBackend, @unchecked Sendable {
         onProgress: @escaping @Sendable (TrashProgressUpdate) -> Void,
         onItemFinished: @escaping @Sendable (Int, TrashOutcome) -> Void
     ) -> [TrashOutcome] {
+        defer { finished.signal() }
         var outcomes: [TrashOutcome] = []
         for (index, url) in urls.enumerated() {
             if isCancelled() {
