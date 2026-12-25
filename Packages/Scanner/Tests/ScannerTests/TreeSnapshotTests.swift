@@ -169,6 +169,72 @@ struct TreeSnapshotTests {
         #expect(snapshotA.record(at: firstRef).allocatedSize == 5)
     }
 
+    // MARK: - Subtree entry estimation (delete progress bar)
+
+    @Test("estimatedEntries counts folders, files, and folded aggregates accurately")
+    func estimatedEntriesCountsSubtree() {
+        let store = TreeStore()
+        func add(_ name: String, parent: NodeRef, flags: UInt8) -> NodeRef {
+            let ref = store.appendRecord(NodeRecord(
+                parentRef: parent,
+                firstChildRef: .invalid,
+                nextSiblingRef: .invalid,
+                nameRef: store.internName(name),
+                allocatedSize: 0,
+                mtime: 0,
+                flags: flags
+            ))
+            if parent.isValid {
+                let first = store.record(at: parent).firstChildRef
+                if !first.isValid {
+                    store.mutateRecord(at: parent) { $0.firstChildRef = ref }
+                } else {
+                    var tail = first
+                    while store.record(at: tail).nextSiblingRef.isValid {
+                        tail = store.record(at: tail).nextSiblingRef
+                    }
+                    store.mutateRecord(at: tail) { $0.nextSiblingRef = ref }
+                }
+            }
+            return ref
+        }
+
+        let root = add("project", parent: .invalid, flags: NodeFlags.isDirectory)
+        let sub = add("src", parent: root, flags: NodeFlags.isDirectory)
+        let big = add("bundle.bin", parent: sub, flags: 0)
+        _ = add("42 files under 1 MB", parent: sub, flags: NodeFlags.isAggregate)
+        _ = add("1 file under 1 MB", parent: root, flags: NodeFlags.isAggregate)
+        let mount = add("External", parent: root, flags: NodeFlags.isDirectory | NodeFlags.isOtherVolume)
+        _ = add("ignored.dat", parent: mount, flags: 0)
+
+        let snap = store.freeze()
+        // project(1) + src(1) + bundle.bin(1) + 42 + 1 + External(1, not entered) = 47
+        #expect(snap.estimatedEntries(under: root) == SubtreeEntryEstimate(entryCount: 47, hasUnreadable: false))
+        #expect(snap.estimatedEntries(under: sub) == SubtreeEntryEstimate(entryCount: 44, hasUnreadable: false))
+        #expect(snap.estimatedEntries(under: big) == SubtreeEntryEstimate(entryCount: 1, hasUnreadable: false))
+        #expect(snap.estimatedEntries(under: .invalid) == SubtreeEntryEstimate(entryCount: 0, hasUnreadable: false))
+    }
+
+    @Test("estimatedEntries flags hasUnreadable when any descendant directory is unreadable")
+    func estimatedEntriesDetectsUnreadable() {
+        let store = TreeStore()
+        let root = store.appendRecord(NodeRecord(
+            parentRef: .invalid, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("root"), allocatedSize: 0, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let locked = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("locked"), allocatedSize: 0, mtime: 0,
+            flags: NodeFlags.isDirectory | NodeFlags.isUnreadable
+        ))
+        store.mutateRecord(at: root) { $0.firstChildRef = locked }
+
+        let snap = store.freeze()
+        let est = snap.estimatedEntries(under: root)
+        #expect(est.entryCount == 2)
+        #expect(est.hasUnreadable == true)
+    }
+
     // MARK: - Helpers
 
     private func makeRecord(nameRef: NameRef, size: Int64) -> NodeRecord {

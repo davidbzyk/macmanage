@@ -1,5 +1,20 @@
 import Foundation
 
+/// Estimated entry count for a subtree in a `TreeSnapshot`.
+public struct SubtreeEntryEstimate: Sendable, Equatable {
+    /// Total filesystem entries counted in the subtree, including the root itself and any
+    /// small files folded into aggregate records.
+    public let entryCount: Int
+    /// True when at least one directory in the subtree could not be listed during scanning,
+    /// so its actual entry count on disk is unknown.
+    public let hasUnreadable: Bool
+
+    public init(entryCount: Int, hasUnreadable: Bool) {
+        self.entryCount = entryCount
+        self.hasUnreadable = hasUnreadable
+    }
+}
+
 /// Immutable, `Sendable` snapshot of a `TreeStore` at a moment in time. Visualization layout
 /// functions, the Inspector, the breadcrumb, and the Trash flow all consume `TreeSnapshot`
 /// values — never `TreeStore` itself. This is the architectural boundary that keeps the
@@ -98,6 +113,44 @@ public struct TreeSnapshot: Sendable {
             cursor = record(at: cursor).nextSiblingRef
         }
         return count
+    }
+
+    /// Estimate the total filesystem entries (files, symlinks, folders) under `ref`, including
+    /// `ref` itself and any folded small-file aggregates. Used to drive a determinate delete
+    /// progress bar without re-walking the disk first.
+    public func estimatedEntries(under ref: NodeRef) -> SubtreeEntryEstimate {
+        guard ref.isValid else { return SubtreeEntryEstimate(entryCount: 0, hasUnreadable: false) }
+        var count = 0
+        var hasUnreadable = false
+        var stack: [NodeRef] = [ref]
+        while let current = stack.popLast() {
+            let rec = record(at: current)
+            if NodeFlags.has(NodeFlags.isAggregate, in: rec.flags) {
+                count += Self.aggregateFileCount(from: name(rec.nameRef))
+                continue
+            }
+            count += 1
+            if NodeFlags.has(NodeFlags.isUnreadable, in: rec.flags) {
+                hasUnreadable = true
+            }
+            if NodeFlags.has(NodeFlags.isDirectory, in: rec.flags)
+                && !NodeFlags.has(NodeFlags.isOtherVolume, in: rec.flags)
+            {
+                var child = rec.firstChildRef
+                while child.isValid {
+                    stack.append(child)
+                    child = record(at: child).nextSiblingRef
+                }
+            }
+        }
+        return SubtreeEntryEstimate(entryCount: count, hasUnreadable: hasUnreadable)
+    }
+
+    /// Parses the leading file count from a folded aggregate name such as `"42 files under 1 MB"`.
+    private static func aggregateFileCount(from label: String) -> Int {
+        let digits = label.prefix { $0 >= "0" && $0 <= "9" }
+        guard !digits.isEmpty, let value = Int(digits), value > 0 else { return 1 }
+        return value
     }
 
     /// Total number of segments visible in this snapshot — frozen + 1 active-copy.

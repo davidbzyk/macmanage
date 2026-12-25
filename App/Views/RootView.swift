@@ -82,17 +82,7 @@ struct RootView: View {
                 } else {
                     DetailPlaceholderView(onPickFolder: pickFolder)
                 }
-                if session.deletingCount > 0 {
-                    DeletingToast(count: session.deletingCount)
-                        .padding()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if let toast = session.lastTrashSummary {
-                    TrashSummaryToast(summary: toast) {
-                        session.lastTrashSummary = nil
-                    }
-                    .padding()
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                DeleteStatusOverlay(session: session)
             }
             .inspector(isPresented: $showInspector) {
                 InspectorView(session: session)
@@ -311,21 +301,147 @@ struct ScanInProgressView: View {
     }
 }
 
-/// Shown while a delete runs, which can take minutes for a folder of millions of files.
-struct DeletingToast: View {
-    /// How many items the delete covers.
-    let count: Int
+/// Isolates high-frequency `session.deleteProgress` updates to the bottom HUD so SwiftUI
+/// does not re-evaluate `RootView` or its table/visualization subviews on every tick.
+private struct DeleteStatusOverlay: View {
+    let session: ScanSession
 
     var body: some View {
-        HStack(spacing: 12) {
-            ProgressView().controlSize(.small)
-            Text(count == 1 ? "Deleting 1 item…" : "Deleting \(count) items…").font(.callout)
+        if let deleteProgress = session.deleteProgress {
+            DeletingToast(
+                progress: deleteProgress,
+                scanRootPath: session.snapshot?.rootPath ?? ""
+            )
+            .padding()
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let toast = session.lastTrashSummary {
+            TrashSummaryToast(summary: toast) {
+                session.lastTrashSummary = nil
+            }
+            .padding()
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .shadow(radius: 6, y: 2)
-        .padding()
+    }
+}
+
+/// Shown while a delete runs, with a linear progress bar, percentage/item meter, live deletion
+/// rate, and the path currently being worked on.
+struct DeletingToast: View {
+    let progress: DeleteProgress
+    let scanRootPath: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "trash")
+                    .foregroundStyle(.secondary)
+                Text(headline)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if progress.totalTargets > 1 {
+                    Text("(\(progress.completedTargets) of \(progress.totalTargets))")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+                if let percent = progress.percent {
+                    Text("\(percent)%")
+                        .font(.callout.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+            }
+
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction, total: 1.0)
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .controlSize(.small)
+            }
+
+            HStack(spacing: 6) {
+                Text(entriesMeterText)
+                if let sizeText = sizeMeterText {
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text(sizeText)
+                }
+                if let rate = progress.itemsPerSecond {
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text("\(rate.formatted())/s")
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+
+            let displayPath = progress.displayPath(relativeTo: scanRootPath)
+            if !displayPath.isEmpty {
+                Text(displayPath)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(width: 440)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color(.separatorColor).opacity(0.5), lineWidth: 0.5)
+        )
+        .shadow(radius: 8, y: 3)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private var headline: String {
+        if progress.totalTargets == 1, let name = progress.singleTargetName, !name.isEmpty {
+            return "Deleting \(name)…"
+        }
+        return progress.totalTargets == 1 ? "Deleting 1 item…" : "Deleting \(progress.totalTargets) items…"
+    }
+
+    private var entriesMeterText: String {
+        if !progress.hasEntryProgress {
+            if progress.totalTargets > 1 {
+                return "\(progress.completedTargets.formatted()) / \(progress.totalTargets.formatted()) items"
+            }
+            return "Deleting…"
+        }
+        if progress.fraction != nil {
+            let unit = progress.estimatedEntries == 1 ? "item" : "items"
+            return "\(progress.entriesRemoved.formatted()) / \(progress.estimatedEntries.formatted()) \(unit)"
+        }
+        let unit = progress.entriesRemoved == 1 ? "item" : "items"
+        return "\(progress.entriesRemoved.formatted()) \(unit) removed"
+    }
+
+    private var sizeMeterText: String? {
+        guard progress.totalBytes > 0 else { return nil }
+        let totalText = ListRow.formatBytes(progress.totalBytes)
+        if progress.totalTargets > 1 && progress.freedBytes > 0 {
+            return "\(ListRow.formatBytes(progress.freedBytes)) / \(totalText)"
+        }
+        return totalText
+    }
+
+    private var accessibilityLabel: String {
+        var parts = [headline]
+        if let percent = progress.percent {
+            parts.append("\(percent) percent")
+        }
+        parts.append(entriesMeterText)
+        if let sizeText = sizeMeterText {
+            parts.append(sizeText)
+        }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -338,6 +454,11 @@ struct TrashSummaryToast: View {
         HStack(spacing: 12) {
             Image(systemName: iconName).foregroundStyle(iconColor)
             Text(summary.headline).font(.callout)
+            if let detail = detailText {
+                Text(detail)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             Spacer(minLength: 12)
             Button { onDismiss() } label: {
                 Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -350,6 +471,25 @@ struct TrashSummaryToast: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         .shadow(radius: 6, y: 2)
         .padding()
+    }
+
+    private var detailText: String? {
+        guard summary.successCount > 0, summary.freedBytes > 0 else { return nil }
+        let freed = ListRow.formatBytes(summary.freedBytes)
+        if summary.elapsedSeconds >= 0.5 {
+            return "· \(freed) freed in \(Self.formatDuration(summary.elapsedSeconds))"
+        }
+        return "· \(freed) freed"
+    }
+
+    private static func formatDuration(_ seconds: Double) -> String {
+        if seconds < 60 {
+            return String(format: "%.1fs", seconds)
+        }
+        let whole = Int(seconds.rounded())
+        let mins = whole / 60
+        let secs = whole % 60
+        return "\(mins)m \(secs)s"
     }
 
     private var iconName: String {
