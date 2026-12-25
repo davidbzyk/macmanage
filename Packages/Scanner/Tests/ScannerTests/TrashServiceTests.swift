@@ -453,6 +453,99 @@ struct LiveDeleteBackendTests {
         try write(followUp)
         #expect(LiveDeleteBackend().trash(followUp).isSuccess)
     }
+
+    @Test("Bounded multi-pass readdir deletes giant flat directories completely across passes")
+    func boundedMultiPassFlatDirectory() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let flat = root.appendingPathComponent("flat")
+        try FileManager.default.createDirectory(at: flat, withIntermediateDirectories: true)
+        let fileCount = 1_200
+        for i in 0..<fileCount {
+            let fd = open(flat.appendingPathComponent("f_\(i).dat").path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+            #expect(fd >= 0)
+            if fd >= 0 { close(fd) }
+        }
+
+        // Force both chunked parallel passes (maxFilesPerPass > flatDirChunkThreshold) and
+        // inline multi-pass (workerCount: 1, maxFilesPerPass: 300).
+        let lastUpdate = OSAllocatedUnfairLock(initialState: TrashProgressUpdate?.none)
+        let backend = LiveDeleteBackend(
+            workerCount: 4,
+            progressIntervalMillis: 0,
+            maxFilesPerPass: 600,
+            maxDirsPerPass: 64
+        )
+        let outcomes = backend.trashBatch(
+            [flat],
+            onProgress: { update in lastUpdate.withLock { $0 = update } },
+            onItemFinished: { _, _ in }
+        )
+
+        #expect(outcomes.count == 1 && outcomes[0].isSuccess)
+        #expect(!FileManager.default.fileExists(atPath: flat.path))
+        #expect(lastUpdate.withLock { $0?.entriesRemoved } == fileCount + 1)
+    }
+
+    @Test("Bounded multi-pass readdir deletes directories exceeding maxDirsPerPass completely")
+    func boundedMultiPassSubdirectories() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tree = root.appendingPathComponent("manydirs")
+        let dirCount = 80
+        let filesPerDir = 2
+        for d in 0..<dirCount {
+            for f in 0..<filesPerDir {
+                try write(tree.appendingPathComponent("d_\(d)/f_\(f).txt"))
+            }
+        }
+
+        let lastUpdate = OSAllocatedUnfairLock(initialState: TrashProgressUpdate?.none)
+        let backend = LiveDeleteBackend(
+            workerCount: 4,
+            progressIntervalMillis: 0,
+            maxFilesPerPass: 64,
+            maxDirsPerPass: 20
+        )
+        let outcomes = backend.trashBatch(
+            [tree],
+            onProgress: { update in lastUpdate.withLock { $0 = update } },
+            onItemFinished: { _, _ in }
+        )
+
+        #expect(outcomes.count == 1 && outcomes[0].isSuccess)
+        #expect(!FileManager.default.fileExists(atPath: tree.path))
+        #expect(lastUpdate.withLock { $0?.entriesRemoved } == 1 + dirCount + dirCount * filesPerDir)
+    }
+
+    @Test("Bounded multi-pass readdir stops cleanly on undeletable read-only directory")
+    func boundedMultiPassReadOnlyDoesNotLoop() throws {
+        let root = try makeTempDir()
+        let roDir = root.appendingPathComponent("readonly_many")
+        defer {
+            _ = chmod(roDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        for i in 0..<30 {
+            try write(roDir.appendingPathComponent("f_\(i).txt"))
+        }
+        #expect(chmod(roDir.path, 0o555) == 0)
+
+        let backend = LiveDeleteBackend(
+            workerCount: 2,
+            progressIntervalMillis: 0,
+            maxFilesPerPass: 10,
+            maxDirsPerPass: 10
+        )
+        let outcome = backend.trash(roDir)
+        guard case .failure(let reason, _) = outcome.result else {
+            Issue.record("expected permissionDenied failure")
+            return
+        }
+        #expect(reason == .permissionDenied)
+        #expect(FileManager.default.fileExists(atPath: roDir.path))
+    }
 }
 
 // MARK: - Helpers

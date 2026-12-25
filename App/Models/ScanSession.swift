@@ -51,94 +51,28 @@ public final class ScanSession {
     /// Result of the most recent delete, surfaced as a toast in the UI.
     public var lastTrashSummary: TrashSummary?
 
+    /// Cached target-level aggregates across `activeDeletes`, recomputed only when target
+    /// membership or target completion changes (never on every `.progress` tick or HUD read).
+    private struct TargetTotals {
+        let totalTargets: Int
+        let completedTargets: Int
+        let estimatedEntries: Int
+        let hasUnreadable: Bool
+        let totalBytes: Int64
+        let freedBytes: Int64
+        let singleTargetName: String?
+        let earliestStart: Date
+    }
+
     /// Active delete batches keyed by operation ID so overlapping deletes compose cleanly.
     private var activeDeletes: [UUID: ActiveDelete] = [:]
 
+    /// Cached target-level summary derived from `activeDeletes`.
+    @ObservationIgnored
+    private var cachedTargetTotals: TargetTotals?
+
     /// Combined live progress across all in-flight deletes, or `nil` when idle.
-    public var deleteProgress: DeleteProgress? {
-        guard !activeDeletes.isEmpty else { return nil }
-        let ops = Array(activeDeletes.values)
-        let allTargets = ops.flatMap(\.targets)
-
-        // Collapse duplicate standardized paths across concurrent batches (for example, a failed
-        // target retried while an earlier batch is still finishing another sibling) preferring
-        // an in-flight target, otherwise a succeeded target.
-        var uniqueByPath: [String: ActiveTarget] = [:]
-        var uniqueOrder: [String] = []
-        for target in allTargets {
-            if let existing = uniqueByPath[target.standardizedPath] {
-                if existing.isCompleted && (!target.isCompleted || (!existing.succeeded && target.succeeded)) {
-                    uniqueByPath[target.standardizedPath] = target
-                }
-            } else {
-                uniqueByPath[target.standardizedPath] = target
-                uniqueOrder.append(target.standardizedPath)
-            }
-        }
-        let uniqueTargets = uniqueOrder.compactMap { uniqueByPath[$0] }
-
-        // Deduplicate targets that overlap by ancestry across concurrent delete batches so
-        // `estimatedEntries`, `totalBytes`, and `freedBytes` never double-count nested trees.
-        let topTargets = uniqueTargets.filter { candidate in
-            !uniqueTargets.contains { other in
-                other.standardizedPath != candidate.standardizedPath
-                    && Self.isPath(candidate.standardizedPath, sameOrInside: other.standardizedPath)
-            }
-        }
-        let shadowedTargets = uniqueTargets.filter { candidate in
-            uniqueTargets.contains { other in
-                other.standardizedPath != candidate.standardizedPath
-                    && Self.isPath(candidate.standardizedPath, sameOrInside: other.standardizedPath)
-            }
-        }
-
-        let totalTargets = topTargets.count
-        let completedTargets = topTargets.filter(\.isCompleted).count
-        let estimatedEntries = topTargets.reduce(0) { $0 + $1.estimatedEntries }
-        let entriesRemoved = ops.reduce(0) { $0 + $1.entriesRemoved }
-        let hasUnreadable = ops.contains { $0.isEstimating } || topTargets.contains { $0.hasUnreadable }
-        let hasEntryProgress = ops.allSatisfy { $0.hasEntryProgress }
-        let totalBytes = topTargets.reduce(Int64(0)) { $0 + $1.allocatedSize }
-
-        var freedBytes: Int64 = 0
-        for top in topTargets {
-            if top.succeeded {
-                freedBytes += top.allocatedSize
-            } else {
-                // If an earlier child delete inside this parent already finished, credit its
-                // non-overlapping bytes up to the parent's allocated size.
-                let succeededDescendants = shadowedTargets.filter {
-                    $0.succeeded && Self.isPath($0.standardizedPath, sameOrInside: top.standardizedPath)
-                }
-                let topDescendants = succeededDescendants.filter { child in
-                    !succeededDescendants.contains { other in
-                        other.standardizedPath != child.standardizedPath
-                            && Self.isPath(child.standardizedPath, sameOrInside: other.standardizedPath)
-                    }
-                }
-                let descendantBytes = topDescendants.reduce(Int64(0)) { $0 + $1.allocatedSize }
-                freedBytes += min(top.allocatedSize, descendantBytes)
-            }
-        }
-
-        let singleName = (topTargets.count == 1) ? topTargets[0].name : nil
-        let latest = ops.max { $0.updatedAt < $1.updatedAt }
-        let earliestStart = ops.map(\.startedAt).min() ?? Date()
-        return DeleteProgress(
-            totalTargets: totalTargets,
-            completedTargets: completedTargets,
-            estimatedEntries: estimatedEntries,
-            entriesRemoved: entriesRemoved,
-            hasUnreadable: hasUnreadable,
-            hasEntryProgress: hasEntryProgress,
-            totalBytes: totalBytes,
-            freedBytes: freedBytes,
-            singleTargetName: singleName,
-            currentPath: latest?.currentPath ?? "",
-            startedAt: earliestStart,
-            updatedAt: latest?.updatedAt ?? earliestStart
-        )
-    }
+    public private(set) var deleteProgress: DeleteProgress?
 
     /// How many top-level items the delete(s) in flight cover, or 0 when none is running.
     public var deletingCount: Int {
@@ -199,16 +133,24 @@ public final class ScanSession {
             }
         }
 
-        // Skip targets already covered by an in-flight delete batch.
-        let inFlightPaths = activeDeletes.values
-            .flatMap(\.targets)
-            .filter { !$0.isCompleted }
-            .map(\.standardizedPath)
-        let targets: [ActiveTarget] = nonOverlapping.compactMap { candidate in
-            let alreadyDeleting = inFlightPaths.contains {
-                Self.isPath(candidate.standardizedPath, sameOrInside: $0)
+        // Skip any target that overlaps an in-flight delete in either direction (same path,
+        // descendant of an active target, or ancestor of an active target) so concurrent batches
+        // cannot race on the same subtree.
+        var inFlightExact: Set<String> = []
+        var inFlightAncestors: Set<String> = []
+        for op in activeDeletes.values {
+            for target in op.targets where !target.isCompleted {
+                inFlightExact.insert(target.standardizedPath)
+                for ancestor in Self.properAncestors(of: target.standardizedPath) {
+                    inFlightAncestors.insert(ancestor)
+                }
             }
-            guard !alreadyDeleting else { return nil }
+        }
+        let targets: [ActiveTarget] = nonOverlapping.compactMap { candidate in
+            let overlapsInFlight = inFlightExact.contains(candidate.standardizedPath)
+                || inFlightAncestors.contains(candidate.standardizedPath)
+                || Self.properAncestors(of: candidate.standardizedPath).contains { inFlightExact.contains($0) }
+            guard !overlapsInFlight else { return nil }
             let covered = [candidate.ref] + (coveredByAncestor[candidate.ref] ?? [])
             return ActiveTarget(
                 ref: candidate.ref,
@@ -232,7 +174,11 @@ public final class ScanSession {
             startedAt: startedAt,
             updatedAt: startedAt
         )
-        defer { activeDeletes.removeValue(forKey: opID) }
+        recomputeTargetTotalsAndProgress()
+        defer {
+            activeDeletes.removeValue(forKey: opID)
+            recomputeTargetTotalsAndProgress()
+        }
 
         let targetRefs = targets.map(\.ref)
         let estimates: [SubtreeEntryEstimate] = await Task.detached(priority: .userInitiated) {
@@ -249,6 +195,7 @@ public final class ScanSession {
             active.isEstimating = false
             active.updatedAt = Date()
             activeDeletes[opID] = active
+            recomputeTargetTotalsAndProgress()
         }
 
         var outcomes: [TrashOutcome] = []
@@ -267,6 +214,7 @@ public final class ScanSession {
                     active.currentPath = update.currentPath
                     active.updatedAt = Date()
                     activeDeletes[opID] = active
+                    refreshDynamicProgress()
                 }
             case .itemFinished(let index, let outcome):
                 guard index >= 0 && index < targets.count else { continue }
@@ -285,6 +233,7 @@ public final class ScanSession {
                     }
                     active.updatedAt = Date()
                     activeDeletes[opID] = active
+                    recomputeTargetTotalsAndProgress()
                 }
                 if outcome.isSuccess {
                     if self.snapshot?.generation == snapshotGeneration {
@@ -314,6 +263,134 @@ public final class ScanSession {
         )
     }
 
+    /// Recomputes `cachedTargetTotals` in O(N log N) using UTF-8 trailing-slash path ordering
+    /// (zero quadratic scans) and updates `deleteProgress`. Called only when target membership,
+    /// estimation, or completion changes.
+    private func recomputeTargetTotalsAndProgress() {
+        guard !activeDeletes.isEmpty else {
+            cachedTargetTotals = nil
+            deleteProgress = nil
+            return
+        }
+
+        let ops = activeDeletes.values
+        var uniqueByPath: [String: ActiveTarget] = [:]
+        for op in ops {
+            for target in op.targets {
+                if let existing = uniqueByPath[target.standardizedPath] {
+                    if existing.isCompleted && (!target.isCompleted || (!existing.succeeded && target.succeeded)) {
+                        uniqueByPath[target.standardizedPath] = target
+                    }
+                } else {
+                    uniqueByPath[target.standardizedPath] = target
+                }
+            }
+        }
+
+        // With trailing-slash keys sorted in raw UTF-8 byte order, all descendants of any path
+        // form one contiguous block immediately after it, enabling single-pass ancestry folding.
+        let keyed = uniqueByPath.values
+            .map { (key: Self.pathPrefixKey($0.standardizedPath), target: $0) }
+            .sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+
+        var totalTargets = 0
+        var completedTargets = 0
+        var estimatedEntries = 0
+        var anyUnreadable = ops.contains { $0.isEstimating }
+        var totalBytes: Int64 = 0
+        var freedBytes: Int64 = 0
+        var singleTargetName: String?
+
+        var currentTop: (key: String, target: ActiveTarget)?
+        var currentDescendantBytes: Int64 = 0
+        var lastSucceededDescendantKey: String?
+
+        func finalizeCurrentTop() {
+            guard let top = currentTop?.target else { return }
+            totalTargets += 1
+            if top.isCompleted { completedTargets += 1 }
+            estimatedEntries += top.estimatedEntries
+            if top.hasUnreadable { anyUnreadable = true }
+            totalBytes += top.allocatedSize
+            if top.succeeded {
+                freedBytes += top.allocatedSize
+            } else {
+                freedBytes += min(top.allocatedSize, currentDescendantBytes)
+            }
+            singleTargetName = (totalTargets == 1) ? top.name : nil
+        }
+
+        for entry in keyed {
+            if let top = currentTop, entry.key.utf8.starts(with: top.key.utf8) {
+                if !top.target.succeeded && entry.target.succeeded {
+                    if let prevKey = lastSucceededDescendantKey,
+                       entry.key.utf8.starts(with: prevKey.utf8)
+                    {
+                        continue
+                    }
+                    currentDescendantBytes += entry.target.allocatedSize
+                    lastSucceededDescendantKey = entry.key
+                }
+            } else {
+                finalizeCurrentTop()
+                currentTop = entry
+                currentDescendantBytes = 0
+                lastSucceededDescendantKey = nil
+            }
+        }
+        finalizeCurrentTop()
+
+        let earliestStart = ops.map(\.startedAt).min() ?? Date()
+        cachedTargetTotals = TargetTotals(
+            totalTargets: totalTargets,
+            completedTargets: completedTargets,
+            estimatedEntries: estimatedEntries,
+            hasUnreadable: anyUnreadable,
+            totalBytes: totalBytes,
+            freedBytes: freedBytes,
+            singleTargetName: singleTargetName,
+            earliestStart: earliestStart
+        )
+        refreshDynamicProgress()
+    }
+
+    /// Updates `deleteProgress` from `cachedTargetTotals` and per-batch live counters in
+    /// O(active batch count) — used on high-frequency `.progress` events without touching targets.
+    private func refreshDynamicProgress() {
+        guard let totals = cachedTargetTotals, !activeDeletes.isEmpty else {
+            deleteProgress = nil
+            return
+        }
+        var entriesRemoved = 0
+        var hasEntryProgress = true
+        var latestPath = ""
+        var latestUpdated = totals.earliestStart
+        var sawOp = false
+        for op in activeDeletes.values {
+            entriesRemoved += op.entriesRemoved
+            if !op.hasEntryProgress { hasEntryProgress = false }
+            if !sawOp || op.updatedAt >= latestUpdated {
+                latestUpdated = op.updatedAt
+                latestPath = op.currentPath
+                sawOp = true
+            }
+        }
+        deleteProgress = DeleteProgress(
+            totalTargets: totals.totalTargets,
+            completedTargets: totals.completedTargets,
+            estimatedEntries: totals.estimatedEntries,
+            entriesRemoved: entriesRemoved,
+            hasUnreadable: totals.hasUnreadable,
+            hasEntryProgress: hasEntryProgress,
+            totalBytes: totals.totalBytes,
+            freedBytes: totals.freedBytes,
+            singleTargetName: totals.singleTargetName,
+            currentPath: latestPath,
+            startedAt: totals.earliestStart,
+            updatedAt: latestUpdated
+        )
+    }
+
     /// Returns the outermost ancestor of `ref` present in `candidates`, or `nil` if none exists.
     private nonisolated static func outermostAncestor(
         of ref: NodeRef,
@@ -331,12 +408,28 @@ public final class ScanSession {
         return found
     }
 
-    /// True when `path` equals `ancestor` or lies strictly beneath it on a path-component boundary.
-    private nonisolated static func isPath(_ path: String, sameOrInside ancestor: String) -> Bool {
-        if path == ancestor { return true }
-        if ancestor == "/" { return path.hasPrefix("/") }
-        let normalizedAncestor = ancestor.hasSuffix("/") ? ancestor : ancestor + "/"
-        return path.hasPrefix(normalizedAncestor)
+    /// Returns all proper ancestor paths of an absolute standardized path (`"/a/b/c"` -> `["/a/b", "/a", "/"]`).
+    private nonisolated static func properAncestors(of path: String) -> [String] {
+        guard path.hasPrefix("/"), path != "/" else { return [] }
+        var result: [String] = []
+        var end = path.endIndex
+        if path.hasSuffix("/") {
+            end = path.index(before: end)
+        }
+        while let slash = path[..<end].lastIndex(of: "/") {
+            if slash == path.startIndex {
+                result.append("/")
+                break
+            }
+            result.append(String(path[..<slash]))
+            end = slash
+        }
+        return result
+    }
+
+    /// Trailing-slash canonical prefix key so descendant checks are exact byte-prefix matches.
+    private nonisolated static func pathPrefixKey(_ path: String) -> String {
+        path.hasSuffix("/") ? path : path + "/"
     }
 
     /// The shared single selection for a multi-row list selection: the one row when exactly one

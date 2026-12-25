@@ -198,13 +198,13 @@ struct ScanSessionTrashTests {
         #expect(session.lastTrashSummary?.freedBytes == 5_000)
     }
 
-    @Test("Concurrent overlapping deletes skip already-covered descendants and avoid double-counting progress")
+    @Test("Concurrent overlapping deletes skip both descendants and ancestors of active targets while allowing siblings")
     func concurrentOverlappingDeletesDeduplicate() async {
         let store = TreeStore()
         store.rootPath = "/Users/test/worktrees"
         let root = store.appendRecord(NodeRecord(
             parentRef: .invalid, firstChildRef: .invalid, nextSiblingRef: .invalid,
-            nameRef: store.internName("worktrees"), allocatedSize: 10_000, mtime: 0, flags: NodeFlags.isDirectory
+            nameRef: store.internName("worktrees"), allocatedSize: 15_000, mtime: 0, flags: NodeFlags.isDirectory
         ))
         let parent = store.appendRecord(NodeRecord(
             parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
@@ -218,53 +218,60 @@ struct ScanSessionTrashTests {
             parentRef: child, firstChildRef: .invalid, nextSiblingRef: .invalid,
             nameRef: store.internName("file.bin"), allocatedSize: 4_000, mtime: 0, flags: 0
         ))
+        let sibling = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("sibling"), allocatedSize: 5_000, mtime: 0, flags: 0
+        ))
         store.mutateRecord(at: root) { $0.firstChildRef = parent }
-        store.mutateRecord(at: parent) { $0.firstChildRef = child }
+        store.mutateRecord(at: parent) { $0.firstChildRef = child; $0.nextSiblingRef = sibling }
         store.mutateRecord(at: child) { $0.firstChildRef = leaf }
 
         let childStarted = DispatchSemaphore(value: 0)
         let childGate = DispatchSemaphore(value: 0)
-        let parentStarted = DispatchSemaphore(value: 0)
-        let parentGate = DispatchSemaphore(value: 0)
+        let siblingStarted = DispatchSemaphore(value: 0)
+        let siblingGate = DispatchSemaphore(value: 0)
         let backend = PerPathGatedBackend(gates: [
             "/Users/test/worktrees/parent/child": (childStarted, childGate),
-            "/Users/test/worktrees/parent": (parentStarted, parentGate),
+            "/Users/test/worktrees/sibling": (siblingStarted, siblingGate),
         ])
         let session = ScanSession(trashService: TrashService(backend: backend))
         session.snapshot = store.freeze()
 
-        // Start child delete first, then start parent delete while child is still running.
+        // Start child delete first.
         let childTask = Task { await session.trash([child]) }
         await withCheckedContinuation { cont in
             DispatchQueue.global().async { childStarted.wait(); cont.resume() }
         }
-        let parentTask = Task { await session.trash([parent]) }
+
+        // Starting an ancestor (`parent`), duplicate (`child`), or descendant (`leaf`) while
+        // `child` is active must all be skipped so batches never race on the same subtree.
+        await session.trash([parent])
+        await session.trash([child])
+        await session.trash([leaf])
+        let pathsAfterOverlap = backend.requestedPaths.withLock { $0 }
+        #expect(pathsAfterOverlap == ["/Users/test/worktrees/parent/child"])
+
+        // A disjoint sibling still runs concurrently and composes cleanly into `deleteProgress`.
+        let siblingTask = Task { await session.trash([sibling]) }
         await withCheckedContinuation { cont in
-            DispatchQueue.global().async { parentStarted.wait(); cont.resume() }
+            DispatchQueue.global().async { siblingStarted.wait(); cont.resume() }
         }
         for _ in 0..<20 {
-            if session.deleteProgress?.totalBytes == 10_000 && session.deleteProgress?.hasUnreadable == false {
+            if session.deleteProgress?.totalTargets == 2 && session.deleteProgress?.hasUnreadable == false {
                 break
             }
             try? await Task.sleep(for: .milliseconds(5))
         }
-
-        // Combined progress should reflect only the encompassing parent (not parent + child).
         let mid = session.deleteProgress
-        #expect(mid?.totalTargets == 1)
-        #expect(mid?.totalBytes == 10_000)
-        // parent(1) + child(1) + leaf(1) = 3 entries (not 3 + 2 = 5).
+        #expect(mid?.totalTargets == 2)
+        #expect(mid?.totalBytes == 9_000)
+        // child(1) + leaf(1) + sibling(1) = 3 entries.
         #expect(mid?.estimatedEntries == 3)
 
-        // Starting another delete of `leaf` while `parent` is in flight must be skipped.
-        await session.trash([leaf])
-        let requestedPaths = backend.requestedPaths.withLock { $0 }
-        #expect(!requestedPaths.contains("/Users/test/worktrees/parent/child/file.bin"))
-
         childGate.signal()
-        parentGate.signal()
+        siblingGate.signal()
         await childTask.value
-        await parentTask.value
+        await siblingTask.value
         #expect(session.deleteProgress == nil)
     }
 

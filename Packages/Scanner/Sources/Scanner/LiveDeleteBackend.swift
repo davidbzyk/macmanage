@@ -30,6 +30,11 @@ public struct LiveDeleteBackend: TrashBackend {
     static let flatDirChunkThreshold = 512
     /// Files per parallel unlink chunk for giant flat directories.
     static let flatDirChunkSize = 512
+    /// Maximum file entries buffered per `readdir` pass before unlinking and rescanning,
+    /// bounding peak memory on directories with hundreds of thousands of entries.
+    static let defaultMaxFilesPerPass = 8_192
+    /// Maximum child subdirectories queued per `readdir` pass before rescanning.
+    static let defaultMaxDirsPerPass = 4_096
     /// Default minimum interval between progress callbacks, in milliseconds.
     public static let defaultProgressIntervalMillis = 50
 
@@ -39,6 +44,10 @@ public struct LiveDeleteBackend: TrashBackend {
     let workerCount: Int
     /// Throttle interval for progress callbacks, in milliseconds.
     let progressIntervalMillis: Int
+    /// Per-pass `readdir` file cap (overridable in tests).
+    let maxFilesPerPass: Int
+    /// Per-pass `readdir` subdirectory cap (overridable in tests).
+    let maxDirsPerPass: Int
 
     /// A backend that protects `home`, the current user's home folder unless a test passes one.
     public init(
@@ -46,9 +55,27 @@ public struct LiveDeleteBackend: TrashBackend {
         workerCount: Int = LiveDeleteBackend.workers,
         progressIntervalMillis: Int = LiveDeleteBackend.defaultProgressIntervalMillis
     ) {
+        self.init(
+            home: home,
+            workerCount: workerCount,
+            progressIntervalMillis: progressIntervalMillis,
+            maxFilesPerPass: Self.defaultMaxFilesPerPass,
+            maxDirsPerPass: Self.defaultMaxDirsPerPass
+        )
+    }
+
+    init(
+        home: String = NSHomeDirectory(),
+        workerCount: Int = LiveDeleteBackend.workers,
+        progressIntervalMillis: Int = LiveDeleteBackend.defaultProgressIntervalMillis,
+        maxFilesPerPass: Int,
+        maxDirsPerPass: Int
+    ) {
         self.home = Self.realPath(home) ?? home
         self.workerCount = max(1, workerCount)
         self.progressIntervalMillis = max(0, progressIntervalMillis)
+        self.maxFilesPerPass = max(1, maxFilesPerPass)
+        self.maxDirsPerPass = max(1, maxDirsPerPass)
     }
 
     /// Deletes `url` and everything under it, or refuses with the reason `refusal` gives.
@@ -70,6 +97,8 @@ public struct LiveDeleteBackend: TrashBackend {
             home: home,
             workerCount: workerCount,
             progressIntervalMillis: progressIntervalMillis,
+            maxFilesPerPass: maxFilesPerPass,
+            maxDirsPerPass: maxDirsPerPass,
             isCancelled: isCancelled,
             onProgress: onProgress,
             onItemFinished: onItemFinished
@@ -212,6 +241,11 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         var sharedFD: Int32 = -1
         /// Unfinished unlink chunks still using `sharedFD`, guarded by `condition`.
         var remainingChunks: Int32 = 0
+        /// True when the latest `readdir` pass stopped at the batch cap before EOF and must be
+        /// re-scanned once this pass's work finishes (provided at least one entry was removed).
+        var needsRescan: Bool = false
+        /// Entries removed during the current bounded pass, guarded by `condition`.
+        var batchRemoved: Int = 0
 
         init(target: TargetState, path: String, parent: DirNode?, name: String) {
             self.target = target
@@ -253,6 +287,8 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
     private let workerCount: Int
     private let maxActiveDirTargets: Int
     private let progressIntervalNanos: UInt64
+    private let maxFilesPerPass: Int
+    private let maxDirsPerPass: Int
     private let isCancelled: @Sendable () -> Bool
     private let onProgress: @Sendable (TrashProgressUpdate) -> Void
     private let onItemFinished: @Sendable (Int, TrashOutcome) -> Void
@@ -287,6 +323,8 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         home: String,
         workerCount: Int,
         progressIntervalMillis: Int,
+        maxFilesPerPass: Int,
+        maxDirsPerPass: Int,
         isCancelled: @escaping @Sendable () -> Bool,
         onProgress: @escaping @Sendable (TrashProgressUpdate) -> Void,
         onItemFinished: @escaping @Sendable (Int, TrashOutcome) -> Void
@@ -295,6 +333,8 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         self.workerCount = workerCount
         self.maxActiveDirTargets = max(workerCount * 4, 32)
         self.progressIntervalNanos = UInt64(progressIntervalMillis) * 1_000_000
+        self.maxFilesPerPass = maxFilesPerPass
+        self.maxDirsPerPass = maxDirsPerPass
         self.isCancelled = isCancelled
         self.onProgress = onProgress
         self.onItemFinished = onItemFinished
@@ -639,7 +679,15 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         }
 
         var childNodes: [DirNode] = []
+        var seenEntries = 0
+        var hitBatchCap = false
         while let ent = readdir(dir) {
+            if (seenEntries & 127) == 0 && isCancelled() {
+                closedir(dir)
+                signalCancellation()
+                return
+            }
+            seenEntries += 1
             let namlen = Int(ent.pointee.d_namlen)
             let dtype = ent.pointee.d_type
             withUnsafePointer(to: &ent.pointee.d_name) { ptr in
@@ -666,6 +714,10 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                         nameBuf.append(contentsOf: UnsafeBufferPointer(start: cstr, count: namlen + 1))
                     }
                 }
+            }
+            if nameOffsets.count >= maxFilesPerPass || childNodes.count >= maxDirsPerPass {
+                hitBatchCap = true
+                break
             }
         }
 
@@ -694,6 +746,8 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                 node.sharedFD = dupFD
                 node.remainingChunks = Int32(chunks.count)
                 node.remainingWork = Int32(addedWork)
+                node.needsRescan = hitBatchCap
+                node.batchRemoved = 0
                 chunkQueue.append(contentsOf: chunks)
                 for child in childNodes { dirQueue.append(.directory(child)) }
                 pending += addedWork - 1
@@ -706,6 +760,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         // Normal directory: unlink all files relative to `fd` after `readdir` finishes so we never
         // mutate the directory B-tree while iterating its cursor.
         var localRemoved = 0
+        var totalRemovedInline = 0
         var localFirstError: Int32?
         var cancelledDuringUnlink = false
         nameBuf.withUnsafeBufferPointer { buf in
@@ -717,6 +772,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                 }
                 if unlinkat(fd, base + offset, 0) == 0 {
                     localRemoved += 1
+                    totalRemovedInline += 1
                     if localRemoved >= 256 {
                         flushProgress(removed: localRemoved, error: localFirstError, target: node.target, currentPath: node.path)
                         localRemoved = 0
@@ -742,11 +798,21 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         }
 
         if childNodes.isEmpty {
+            if hitBatchCap && totalRemovedInline > 0 && !isCancelled() {
+                // More entries remain in this directory; re-queue `node` in place of this item.
+                condition.lock()
+                dirQueue.append(.directory(node))
+                condition.signal()
+                condition.unlock()
+                return
+            }
             finishDirectory(node)
             completePendingItem()
         } else {
             condition.lock()
             node.remainingWork = Int32(childNodes.count)
+            node.needsRescan = hitBatchCap
+            node.batchRemoved = totalRemovedInline
             for child in childNodes { dirQueue.append(.directory(child)) }
             pending += childNodes.count - 1
             for _ in 0..<min(childNodes.count, workerCount) { condition.signal() }
@@ -786,7 +852,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             return
         }
 
-        // Close sharedFD BEFORE decrementing remainingWork so the FD is guaranteed closed before rmdir.
+        // Close sharedFD BEFORE decrementing remainingWork so the FD is guaranteed closed before rmdir/rescan.
         var fdToClose: Int32 = -1
         let update: TrashProgressUpdate?
         condition.lock()
@@ -794,6 +860,7 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
             node.target.firstError = err
         }
         entriesRemoved += localRemoved
+        node.batchRemoved += localRemoved
         update = makeProgressUpdateLocked(currentPath: node.path, force: false)
         node.remainingChunks -= 1
         if node.remainingChunks == 0 {
@@ -807,9 +874,20 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
         if let update { emitProgress(update) }
         if fdToClose >= 0 { close(fdToClose) }
 
+        var nodeReady = false
         condition.lock()
         node.remainingWork -= 1
-        let nodeReady = (node.remainingWork == 0)
+        if node.remainingWork == 0 {
+            if node.needsRescan && node.batchRemoved > 0 && !isCancelled() {
+                node.needsRescan = false
+                node.batchRemoved = 0
+                dirQueue.append(.directory(node))
+                pending += 1
+                condition.signal()
+            } else {
+                nodeReady = true
+            }
+        }
         condition.unlock()
 
         if nodeReady {
@@ -855,16 +933,27 @@ private final class ParallelDeleteRunner: @unchecked Sendable {
                 break
             } else {
                 let parent = cur.parent!
-                let parentReady: Bool
+                var parentReady = false
                 let update: TrashProgressUpdate?
                 condition.lock()
                 if removed {
                     entriesRemoved += 1
+                    parent.batchRemoved += 1
                 } else if let err, err != ENOENT, cur.target.firstError == nil {
                     cur.target.firstError = err
                 }
                 parent.remainingWork -= 1
-                parentReady = (parent.remainingWork == 0)
+                if parent.remainingWork == 0 {
+                    if parent.needsRescan && parent.batchRemoved > 0 && !isCancelled() {
+                        parent.needsRescan = false
+                        parent.batchRemoved = 0
+                        dirQueue.append(.directory(parent))
+                        pending += 1
+                        condition.signal()
+                    } else {
+                        parentReady = true
+                    }
+                }
                 update = makeProgressUpdateLocked(currentPath: cur.path, force: false)
                 condition.unlock()
 
