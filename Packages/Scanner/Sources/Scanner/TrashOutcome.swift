@@ -42,3 +42,37 @@ public enum TrashFailureReason: Sendable, Equatable {
     /// Any other failure. Inspect `localizedDescription` for detail.
     case other
 }
+
+/// Live progress snapshot emitted during a delete batch.
+public struct TrashProgressUpdate: Sendable, Equatable {
+    /// Total filesystem entries (files, symlinks, folders) removed so far across the batch.
+    public let entriesRemoved: Int
+    /// Top-level requested targets finished so far (whether succeeded or failed).
+    public let completedTargets: Int
+    /// Total top-level targets in the batch.
+    public let totalTargets: Int
+    /// Path of the file or folder most recently processed.
+    public let currentPath: String
+
+    public init(
+        entriesRemoved: Int,
+        completedTargets: Int,
+        totalTargets: Int,
+        currentPath: String
+    ) {
+        self.entriesRemoved = entriesRemoved
+        self.completedTargets = completedTargets
+        self.totalTargets = totalTargets
+        self.currentPath = currentPath
+    }
+}
+
+/// Stream events emitted by `TrashService.trashStream(_:)`.
+public enum TrashEvent: Sendable, Equatable {
+    /// Periodic progress update while deletion is in flight.
+    case progress(TrashProgressUpdate)
+    /// One top-level target finished; `index` matches its position in the input URL array.
+    case itemFinished(index: Int, outcome: TrashOutcome)
+    /// All targets finished; `outcomes` is in input order.
+    case finished([TrashOutcome])
+}

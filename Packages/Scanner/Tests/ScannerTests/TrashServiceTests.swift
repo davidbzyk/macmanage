@@ -1,8 +1,9 @@
 import Testing
 import Foundation
+import os
 @testable import Scanner
 
-@Suite("TrashService — batch deletes in order, per-item outcomes")
+@Suite("TrashService — batch deletes in order, streaming progress, per-item outcomes")
 struct TrashServiceTests {
 
     @Test("Batch delete preserves input order in the outcomes array")
@@ -22,6 +23,36 @@ struct TrashServiceTests {
         backend.programmedResponses[url("/c")] = .success
         let outcomes = await TrashService(backend: backend).trash([url("/a"), url("/b"), url("/c")])
         #expect(outcomes.map(\.isSuccess) == [true, false, true])
+    }
+
+    @Test("trashStream yields itemFinished, progress updates, and final outcomes in order")
+    func streamEvents() async {
+        let backend = MockTrashBackend()
+        backend.programmedResponses[url("/a")] = .success
+        backend.programmedResponses[url("/b")] = .failure(reason: .permissionDenied, localizedDescription: "denied")
+        backend.programmedResponses[url("/c")] = .success
+
+        var finishedItems: [(Int, Bool)] = []
+        var progressUpdates: [TrashProgressUpdate] = []
+        var finalOutcomes: [TrashOutcome] = []
+
+        for await event in TrashService(backend: backend).trashStream([url("/a"), url("/b"), url("/c")]) {
+            switch event {
+            case .itemFinished(let index, let outcome):
+                finishedItems.append((index, outcome.isSuccess))
+            case .progress(let update):
+                progressUpdates.append(update)
+            case .finished(let outcomes):
+                finalOutcomes = outcomes
+            }
+        }
+
+        #expect(finishedItems.map(\.0) == [0, 1, 2])
+        #expect(finishedItems.map(\.1) == [true, false, true])
+        #expect(progressUpdates.count == 3)
+        #expect(progressUpdates.last?.completedTargets == 3)
+        #expect(progressUpdates.last?.totalTargets == 3)
+        #expect(finalOutcomes.map(\.originalURL) == [url("/a"), url("/b"), url("/c")])
     }
 }
 
@@ -61,20 +92,160 @@ struct LiveDeleteBackendTests {
         #expect(FileManager.default.fileExists(atPath: keep.path))
     }
 
-    @Test("A folder with more children than one split level deletes fully across workers")
-    func parallelSplit() throws {
+    @Test("Skewed deep tree deletes fully across workers and streams exact monotonic entry counts")
+    func skewedTreeAndProgressCounts() throws {
         let root = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: root) }
-        let tree = root.appendingPathComponent("tree")
-        for folder in 0..<3 {
-            for file in 0..<(LiveDeleteBackend.workers * 8) {
-                try write(tree.appendingPathComponent("f\(folder)/x\(file)"))
+        let tree = root.appendingPathComponent("project")
+        // 40 top-level files + 1 deep nested subtree (the exact shape that stalled static pre-splitting).
+        for i in 0..<40 {
+            try write(tree.appendingPathComponent("top_\(i).txt"))
+        }
+        let subDirs = 10
+        let filesPerSub = 25
+        for d in 0..<subDirs {
+            for f in 0..<filesPerSub {
+                try write(tree.appendingPathComponent("node_modules/pkg_\(d)/lib/file_\(f).js"))
             }
         }
-        #expect(LiveDeleteBackend.workItems(under: tree.path).count == 3 * LiveDeleteBackend.workers * 8)
+        // Expected entries:
+        // project(1) + 40 top files + node_modules(1) + 10 pkg dirs + 10 lib dirs + 250 js files = 312
+        let expectedEntries = 1 + 40 + 1 + subDirs * 2 + subDirs * filesPerSub
 
-        #expect(LiveDeleteBackend().trash(tree).isSuccess)
+        let updates = OSAllocatedUnfairLock(initialState: [TrashProgressUpdate]())
+        let backend = LiveDeleteBackend(progressIntervalMillis: 0)
+        let outcomes = backend.trashBatch(
+            [tree],
+            onProgress: { update in updates.withLock { $0.append(update) } },
+            onItemFinished: { _, _ in }
+        )
+
+        #expect(outcomes.count == 1 && outcomes[0].isSuccess)
         #expect(!FileManager.default.fileExists(atPath: tree.path))
+
+        let recorded = updates.withLock { $0 }
+        #expect(!recorded.isEmpty)
+        for pair in zip(recorded, recorded.dropFirst()) {
+            #expect(pair.0.entriesRemoved <= pair.1.entriesRemoved)
+        }
+        #expect(recorded.last?.entriesRemoved == expectedEntries)
+        #expect(recorded.last?.completedTargets == 1)
+        #expect(recorded.last?.totalTargets == 1)
+    }
+
+    @Test("Giant flat directory exceeding chunk threshold deletes cleanly in parallel")
+    func giantFlatDirectoryChunking() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let flat = root.appendingPathComponent("flat")
+        try FileManager.default.createDirectory(at: flat, withIntermediateDirectories: true)
+        let fileCount = LiveDeleteBackend.flatDirChunkThreshold + 250
+        for i in 0..<fileCount {
+            let fd = open(flat.appendingPathComponent("f_\(i).dat").path, O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+            #expect(fd >= 0)
+            if fd >= 0 { close(fd) }
+        }
+
+        let lastUpdate = OSAllocatedUnfairLock(initialState: TrashProgressUpdate?.none)
+        let outcomes = LiveDeleteBackend(workerCount: 4, progressIntervalMillis: 0).trashBatch(
+            [flat],
+            onProgress: { update in lastUpdate.withLock { $0 = update } },
+            onItemFinished: { _, _ in }
+        )
+
+        #expect(outcomes.count == 1 && outcomes[0].isSuccess)
+        #expect(!FileManager.default.fileExists(atPath: flat.path))
+        // fileCount files + 1 directory itself.
+        #expect(lastUpdate.withLock { $0?.entriesRemoved } == fileCount + 1)
+    }
+
+    @Test("Deeply nested path exceeding PATH_MAX deletes cleanly via openat fallback")
+    func longPathDeletion() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("deep")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+
+        // Build nested directories past macOS PATH_MAX (1024 bytes) using openat + mkdirat.
+        let segment = String(repeating: "a", count: 80)
+        var fd = open(target.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        #expect(fd >= 0)
+        for _ in 0..<16 { // 16 * 81 = 1296 bytes > PATH_MAX
+            #expect(mkdirat(fd, segment, 0o755) == 0)
+            let next = openat(fd, segment, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            close(fd)
+            #expect(next >= 0)
+            fd = next
+        }
+        let leaf = openat(fd, "leaf.txt", O_CREAT | O_WRONLY | O_TRUNC, 0o644)
+        #expect(leaf >= 0)
+        if leaf >= 0 { close(leaf) }
+        close(fd)
+
+        let outcome = LiveDeleteBackend().trash(target)
+        #expect(outcome.isSuccess)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test("Parallel batch preserves input order across folders, files, missing paths and refusals")
+    func parallelMixedBatch() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let folder1 = root.appendingPathComponent("folder1")
+        try write(folder1.appendingPathComponent("sub/a.txt"))
+        let file1 = root.appendingPathComponent("file1.txt")
+        try write(file1)
+        let missing = root.appendingPathComponent("missing.txt")
+        let home = "/Users/no-such-user-\(UUID().uuidString)"
+        let refused = URL(fileURLWithPath: home)
+        let folder2 = root.appendingPathComponent("folder2")
+        try write(folder2.appendingPathComponent("b.txt"))
+
+        let inputs = [folder1, file1, missing, refused, folder2]
+        let finishedIndices = OSAllocatedUnfairLock(initialState: Set<Int>())
+        let outcomes = LiveDeleteBackend(home: home).trashBatch(
+            inputs,
+            onProgress: { _ in },
+            onItemFinished: { index, _ in finishedIndices.withLock { _ = $0.insert(index) } }
+        )
+
+        #expect(outcomes.map(\.originalURL) == inputs)
+        #expect(outcomes[0].isSuccess)
+        #expect(outcomes[1].isSuccess)
+        if case .failure(let r2, _) = outcomes[2].result { #expect(r2 == .noSuchFile) } else { Issue.record("expected noSuchFile") }
+        if case .failure(let r3, _) = outcomes[3].result { #expect(r3 == .refused) } else { Issue.record("expected refused") }
+        #expect(outcomes[4].isSuccess)
+        #expect(finishedIndices.withLock { $0 } == Set(0..<inputs.count))
+        #expect(!FileManager.default.fileExists(atPath: folder1.path))
+        #expect(!FileManager.default.fileExists(atPath: file1.path))
+        #expect(!FileManager.default.fileExists(atPath: folder2.path))
+    }
+
+    @Test("Read-only directory containing a file fails with permissionDenied")
+    func readOnlyDirectoryFailsWithPermissionDenied() throws {
+        let root = try makeTempDir()
+        let roDir = root.appendingPathComponent("readonly")
+        defer {
+            _ = chmod(roDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try write(roDir.appendingPathComponent("inside.txt"))
+        #expect(chmod(roDir.path, 0o555) == 0)
+
+        let outcome = LiveDeleteBackend().trash(roDir)
+        guard case .failure(let reason, _) = outcome.result else {
+            Issue.record("expected permissionDenied failure")
+            return
+        }
+        #expect(reason == .permissionDenied)
+        #expect(FileManager.default.fileExists(atPath: roDir.path))
+    }
+
+    @Test("Empty batch returns empty outcomes")
+    func emptyBatch() {
+        let outcomes = LiveDeleteBackend().trashBatch([], onProgress: { _ in }, onItemFinished: { _, _ in })
+        #expect(outcomes.isEmpty)
     }
 
     @Test("A single file deletes, and a missing path is a noSuchFile failure")

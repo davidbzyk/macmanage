@@ -4,7 +4,7 @@
 #
 # Fails when production sources (App, Packages/*/Sources) call a delete API anywhere else:
 #   - FileManager.removeItem(at:) / removeItem(atPath:)
-#   - removefile(), unlink(), rmdir()
+#   - removefile(), unlink(), unlinkat(), rmdir()
 #   - FileManager.trashItem — every delete is permanent, nothing goes to the Trash
 # Test code may clean up temp fixtures and is not checked.
 
@@ -16,7 +16,7 @@ BACKEND="Packages/Scanner/Sources/Scanner/LiveDeleteBackend.swift"
 violations=$(
   grep -rnE --include="*.swift" \
     -e 'removeItem\(at(Path)?:' \
-    -e '(^|[^A-Za-z_.])(removefile|unlink|rmdir)\(' \
+    -e '(^|[^A-Za-z_.])(removefile|unlink|unlinkat|rmdir)\(' \
     -e 'trashItem\(' \
     "$REPO_ROOT/App" "$REPO_ROOT/Packages/Scanner/Sources" \
     "$REPO_ROOT/Packages/Visualization/Sources" "$REPO_ROOT/Packages/Cleanup/Sources" \

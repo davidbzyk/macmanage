@@ -8,11 +8,8 @@ let package = Package(
         .library(name: "Scanner", targets: ["Scanner"]),
     ],
     targets: [
-        // removefile(3) for Swift: SDKs before macOS 27 don't export it through `Darwin`.
-        .target(name: "CRemoveFile", path: "Sources/CRemoveFile"),
         .target(
             name: "Scanner",
-            dependencies: ["CRemoveFile"],
             path: "Sources/Scanner",
             swiftSettings: [
                 .swiftLanguageMode(.v6),

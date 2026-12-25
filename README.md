@@ -30,7 +30,7 @@ Requires macOS 14 Sonoma or later, on Apple silicon or Intel.
   - **Duplicates:** matched by content hash, leaving out APFS clones, which free nothing when deleted.
   - **Stale files:** files over 1 MB that haven't changed in a year.
   - **Large files.**
-- **Fast, permanent deletion:** `removefile(3)`, the call under `rm -rf`, on 4 threads. A guard refuses the disk root, system folders, whole disks, home folders and `~/Library`.
+- **Fast, permanent deletion with live progress:** a parallel work-stealing `readdir` + `unlinkat` engine across up to 6 threads (with flat-directory chunking and a live progress bar, item/size meter, and throughput rate). A guard refuses the disk root, system folders, whole disks, home folders and `~/Library`.
 - **Multi-select:** Shift- or Cmd-click (or Shift+arrows, Cmd-A) in the list, then Delete removes them all after one confirmation.
 - **Fast, light scans:**
   - Several threads list folders at once with `getattrlistbulk(2)`.

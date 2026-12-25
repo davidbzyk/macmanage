@@ -58,7 +58,7 @@ SwiftUI views read the TreeSnapshot
    HierarchicalListView, TreemapView, SunburstView, SplitVisualizationView,
    LargeFilesView, StaleFilesView, DuplicatesView, InspectorView
 
-TrashService (actor) ──► LiveDeleteBackend (GCD threads)
+TrashService (actor) ──► LiveDeleteBackend (parallel POSIX worker threads)
 ```
 
 `TreeSnapshot` is `Sendable` and immutable, so every view and every cleanup analysis reads it without locks. Duplicate detection hashes files with at most four reads in flight.
@@ -67,8 +67,11 @@ TrashService (actor) ──► LiveDeleteBackend (GCD threads)
 
 Every delete is permanent. Nothing goes to the Trash and there is no undo; the confirmation sheet says so. The `trash` names in the code (`TrashService`, `TrashOutcome`, `TrashConfirmModal`) are historical.
 
-- `ScanSession` hands the selected URLs to `TrashService`, an actor that runs the batch off the main thread and returns one `TrashOutcome` per URL. A failure doesn't stop the batch.
-- `LiveDeleteBackend` deletes with `removefile(3)`, the call under `rm -rf`, spreading a big folder's contents over 4 threads. That was the fastest count measured: faster than `/bin/rm -rf` and `FileManager.removeItem`. Symlinks are removed, never followed.
+- `ScanSession` estimates each target's entry count from the in-memory `TreeSnapshot` (including folded small-file aggregates), then streams `TrashEvent`s from `TrashService.trashStream(_:)`. Each target is marked deleted in `trashedRefs` as soon as it finishes, while `DeletingToast` shows a live linear progress bar, percentage/item meter, deletion rate, and current path.
+- `LiveDeleteBackend` runs the entire batch across one shared pool of up to 6 worker threads using `open(O_NOFOLLOW)` + `fdopendir`/`readdir` + `unlinkat` + bottom-up `rmdir`.
+  - Using `dirent.d_type` avoids `lstat` per file, and `unlinkat` avoids per-file full-path resolution.
+  - Dynamic work-stealing keeps every worker busy even on skewed trees (such as a project folder with one huge `node_modules/`), and giant flat directories (>512 files) are chunked across workers with bounded open FDs.
+  - Paths deeper than `PATH_MAX` fall back cleanly to thread-safe `openat` traversal. Symlinks are removed, never followed, and `fstat` device checks prevent crossing mount points.
 - Before deleting, `LiveDeleteBackend.refusal(forPath:home:)` refuses:
   - the disk root and top-level folders
   - anything under `/System`
@@ -77,7 +80,7 @@ Every delete is permanent. Nothing goes to the Trash and there is no undo; the c
   - `~/Library`
 
   It checks both the given path and its resolved real location, so a symlinked parent can't slip a protected folder past it.
-- `Scripts/check-delete-path.sh` fails CI if any production source outside `LiveDeleteBackend` calls a delete API (`removeItem`, `removefile`, `unlink`, `rmdir`, `trashItem`).
+- `Scripts/check-delete-path.sh` fails CI if any production source outside `LiveDeleteBackend` calls a delete API (`removeItem`, `removefile`, `unlink`, `unlinkat`, `rmdir`, `trashItem`).
 
 Tests swap in an in-memory `TrashBackend`, so they never touch the disk.
 
