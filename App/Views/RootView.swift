@@ -409,6 +409,12 @@ struct DeletingToast: View {
     }
 
     private var entriesMeterText: String {
+        if !progress.hasEntryProgress {
+            if progress.totalTargets > 1 {
+                return "\(progress.completedTargets.formatted()) / \(progress.totalTargets.formatted()) items"
+            }
+            return "Deleting…"
+        }
         if progress.fraction != nil {
             let unit = progress.estimatedEntries == 1 ? "item" : "items"
             return "\(progress.entriesRemoved.formatted()) / \(progress.estimatedEntries.formatted()) \(unit)"

@@ -67,11 +67,12 @@ TrashService (actor) ──► LiveDeleteBackend (parallel POSIX worker threads)
 
 Every delete is permanent. Nothing goes to the Trash and there is no undo; the confirmation sheet says so. The `trash` names in the code (`TrashService`, `TrashOutcome`, `TrashConfirmModal`) are historical.
 
-- `ScanSession` estimates each target's entry count from the in-memory `TreeSnapshot` (including folded small-file aggregates), then streams `TrashEvent`s from `TrashService.trashStream(_:)`. Each target is marked deleted in `trashedRefs` as soon as it finishes, while `DeletingToast` shows a live linear progress bar, percentage/item meter, deletion rate, and current path.
-- `LiveDeleteBackend` runs the entire batch across one shared pool of up to 6 worker threads using `open(O_NOFOLLOW)` + `fdopendir`/`readdir` + `unlinkat` + bottom-up `rmdir`.
+- `ScanSession` publishes `deleteProgress` immediately, estimates each target's entry count off the main actor from the in-memory `TreeSnapshot` (including folded small-file aggregates), deduplicates overlapping ancestor/descendant targets, and streams `TrashEvent`s from `TrashService.trashStream(_:)`. Each target is marked deleted in `trashedRefs` as soon as it finishes, while `DeletingToast` shows a live linear progress bar, percentage/item meter, deletion rate, and current path.
+- `LiveDeleteBackend` runs the entire batch across one shared pool of up to 6 worker threads using descriptor-anchored `openat(O_NOFOLLOW)` + `fdopendir`/`readdir` + `unlinkat` (including bottom-up `unlinkat(AT_REMOVEDIR)`).
+  - Every top-level target is anchored to verified parent and root directory file descriptors (`fcntl(F_GETPATH)` checked against `refusal(forPath:home:)`) and all child opens, unlinks, and directory removals stay relative to those descriptors, closing ancestor-symlink TOCTOU races and handling paths longer than `PATH_MAX` without `chdir`.
   - Using `dirent.d_type` avoids `lstat` per file, and `unlinkat` avoids per-file full-path resolution.
   - Dynamic work-stealing keeps every worker busy even on skewed trees (such as a project folder with one huge `node_modules/`), and giant flat directories (>512 files) are chunked across workers with bounded open FDs.
-  - Paths deeper than `PATH_MAX` fall back cleanly to thread-safe `openat` traversal. Symlinks are removed, never followed, and `fstat` device checks prevent crossing mount points.
+  - Symlinks are removed, never followed; targets that are themselves mount points are refused before traversal (by comparing target and parent device/inode identity), and per-hop `fstat` device checks prevent crossing nested mount points.
 - Before deleting, `LiveDeleteBackend.refusal(forPath:home:)` refuses:
   - the disk root and top-level folders
   - anything under `/System`

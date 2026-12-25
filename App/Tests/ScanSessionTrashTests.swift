@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import Scanner
 @testable import MacManage
@@ -89,9 +90,12 @@ struct ScanSessionTrashTests {
                 cont.resume()
             }
         }
-        // Yield so MainActor processes the streamed events queued before the gate.
+        // Yield so MainActor processes both `.itemFinished` and `.progress` queued before the gate.
         for _ in 0..<20 {
-            if session.deleteProgress?.completedTargets == 1 && session.trashedRefs.contains(dirA) {
+            if session.deleteProgress?.completedTargets == 1
+                && session.deleteProgress?.entriesRemoved == 10
+                && session.trashedRefs.contains(dirA)
+            {
                 break
             }
             try? await Task.sleep(for: .milliseconds(5))
@@ -154,6 +158,164 @@ struct ScanSessionTrashTests {
 
         #expect(session.trashedRefs.isEmpty, "refs from the prior scan must not pollute the new scan")
     }
+
+    @Test("Within-batch ancestor and descendant selection deduplicates work, bytes, and marks both refs")
+    func withinBatchOverlapDeduplicates() async {
+        let store = TreeStore()
+        store.rootPath = "/Users/test/worktrees"
+        let root = store.appendRecord(NodeRecord(
+            parentRef: .invalid, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("worktrees"), allocatedSize: 5_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let parent = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("parent"), allocatedSize: 5_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let child = store.appendRecord(NodeRecord(
+            parentRef: parent, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("child"), allocatedSize: 3_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let leaf = store.appendRecord(NodeRecord(
+            parentRef: child, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("file.bin"), allocatedSize: 3_000, mtime: 0, flags: 0
+        ))
+        store.mutateRecord(at: root) { $0.firstChildRef = parent }
+        store.mutateRecord(at: parent) { $0.firstChildRef = child }
+        store.mutateRecord(at: child) { $0.firstChildRef = leaf }
+
+        let backend = MockTrashBackend()
+        let session = ScanSession(trashService: TrashService(backend: backend))
+        session.snapshot = store.freeze()
+
+        // Pass descendant before ancestor + duplicate ref to verify order-independent collapsing.
+        await session.trash([leaf, child, parent, child])
+
+        #expect(backend.deleted == [URL(fileURLWithPath: "/Users/test/worktrees/parent")])
+        #expect(session.trashedRefs.contains(parent))
+        #expect(session.trashedRefs.contains(child))
+        #expect(session.trashedRefs.contains(leaf))
+        #expect(session.lastTrashSummary?.successCount == 1)
+        #expect(session.lastTrashSummary?.freedBytes == 5_000)
+    }
+
+    @Test("Concurrent overlapping deletes skip already-covered descendants and avoid double-counting progress")
+    func concurrentOverlappingDeletesDeduplicate() async {
+        let store = TreeStore()
+        store.rootPath = "/Users/test/worktrees"
+        let root = store.appendRecord(NodeRecord(
+            parentRef: .invalid, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("worktrees"), allocatedSize: 10_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let parent = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("parent"), allocatedSize: 10_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let child = store.appendRecord(NodeRecord(
+            parentRef: parent, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("child"), allocatedSize: 4_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let leaf = store.appendRecord(NodeRecord(
+            parentRef: child, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("file.bin"), allocatedSize: 4_000, mtime: 0, flags: 0
+        ))
+        store.mutateRecord(at: root) { $0.firstChildRef = parent }
+        store.mutateRecord(at: parent) { $0.firstChildRef = child }
+        store.mutateRecord(at: child) { $0.firstChildRef = leaf }
+
+        let childStarted = DispatchSemaphore(value: 0)
+        let childGate = DispatchSemaphore(value: 0)
+        let parentStarted = DispatchSemaphore(value: 0)
+        let parentGate = DispatchSemaphore(value: 0)
+        let backend = PerPathGatedBackend(gates: [
+            "/Users/test/worktrees/parent/child": (childStarted, childGate),
+            "/Users/test/worktrees/parent": (parentStarted, parentGate),
+        ])
+        let session = ScanSession(trashService: TrashService(backend: backend))
+        session.snapshot = store.freeze()
+
+        // Start child delete first, then start parent delete while child is still running.
+        let childTask = Task { await session.trash([child]) }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async { childStarted.wait(); cont.resume() }
+        }
+        let parentTask = Task { await session.trash([parent]) }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async { parentStarted.wait(); cont.resume() }
+        }
+        for _ in 0..<20 {
+            if session.deleteProgress?.totalBytes == 10_000 && session.deleteProgress?.hasUnreadable == false {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        // Combined progress should reflect only the encompassing parent (not parent + child).
+        let mid = session.deleteProgress
+        #expect(mid?.totalTargets == 1)
+        #expect(mid?.totalBytes == 10_000)
+        // parent(1) + child(1) + leaf(1) = 3 entries (not 3 + 2 = 5).
+        #expect(mid?.estimatedEntries == 3)
+
+        // Starting another delete of `leaf` while `parent` is in flight must be skipped.
+        await session.trash([leaf])
+        let requestedPaths = backend.requestedPaths.withLock { $0 }
+        #expect(!requestedPaths.contains("/Users/test/worktrees/parent/child/file.bin"))
+
+        childGate.signal()
+        parentGate.signal()
+        await childTask.value
+        await parentTask.value
+        #expect(session.deleteProgress == nil)
+    }
+
+    @Test("Cancelling an in-flight trash task clears active state without publishing a 0/0 summary")
+    func cancellingTrashDoesNotPublishBogusSummary() async {
+        let store = TreeStore()
+        store.rootPath = "/Users/test/worktrees"
+        let root = store.appendRecord(NodeRecord(
+            parentRef: .invalid, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("worktrees"), allocatedSize: 2_000, mtime: 0, flags: NodeFlags.isDirectory
+        ))
+        let a = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("a.txt"), allocatedSize: 1_000, mtime: 0, flags: 0
+        ))
+        let b = store.appendRecord(NodeRecord(
+            parentRef: root, firstChildRef: .invalid, nextSiblingRef: .invalid,
+            nameRef: store.internName("b.txt"), allocatedSize: 1_000, mtime: 0, flags: 0
+        ))
+        store.mutateRecord(at: root) { $0.firstChildRef = a }
+        store.mutateRecord(at: a) { $0.nextSiblingRef = b }
+
+        let gate = DispatchSemaphore(value: 0)
+        let midPointReached = DispatchSemaphore(value: 0)
+        let backend = GatedProgressBackend(
+            midpointEntries: 1,
+            midPointReached: midPointReached,
+            releaseGate: gate
+        )
+        let session = ScanSession(trashService: TrashService(backend: backend))
+        session.snapshot = store.freeze()
+
+        let task = Task { await session.trash([a, b]) }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async { midPointReached.wait(); cont.resume() }
+        }
+        // Let the task drain item 0 and suspend in `for await` before cancelling so `onTermination`
+        // fires deterministically prior to releasing the backend gate.
+        for _ in 0..<20 {
+            if session.trashedRefs.contains(a) { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        task.cancel()
+        await Task.yield()
+        gate.signal()
+        await task.value
+
+        #expect(session.deleteProgress == nil)
+        #expect(session.lastTrashSummary == nil)
+        #expect(backend.wasCancelled.withLock { $0 })
+    }
 }
 
 @Suite("DeleteProgress — fraction, percent, rate, and display path")
@@ -165,6 +327,7 @@ struct DeleteProgressTests {
         estimatedEntries: Int = 100,
         entriesRemoved: Int = 0,
         hasUnreadable: Bool = false,
+        hasEntryProgress: Bool = true,
         currentPath: String = "/Users/test/worktrees/wt-1/node_modules",
         elapsed: TimeInterval = 2.0
     ) -> DeleteProgress {
@@ -175,6 +338,7 @@ struct DeleteProgressTests {
             estimatedEntries: estimatedEntries,
             entriesRemoved: entriesRemoved,
             hasUnreadable: hasUnreadable,
+            hasEntryProgress: hasEntryProgress,
             totalBytes: 1_000_000,
             freedBytes: 0,
             singleTargetName: totalTargets == 1 ? "wt-1" : nil,
@@ -182,6 +346,14 @@ struct DeleteProgressTests {
             startedAt: start,
             updatedAt: start.addingTimeInterval(elapsed)
         )
+    }
+
+    @Test("Fallback backends without entry counts use target-level fraction and omit entry rate")
+    func fallbackTargetOnlyProgress() {
+        #expect(makeProgress(totalTargets: 1, completedTargets: 0, hasEntryProgress: false).fraction == nil)
+        #expect(makeProgress(totalTargets: 4, completedTargets: 1, hasEntryProgress: false).percent == 25)
+        #expect(makeProgress(totalTargets: 4, completedTargets: 4, hasEntryProgress: false).percent == 100)
+        #expect(makeProgress(totalTargets: 4, completedTargets: 2, entriesRemoved: 50, hasEntryProgress: false).itemsPerSecond == nil)
     }
 
     @Test("Determinate fraction scales smoothly, caps at 99% while running, and hits 100% when finished")
@@ -221,6 +393,7 @@ private final class GatedProgressBackend: TrashBackend, @unchecked Sendable {
     let midpointEntries: Int
     let midPointReached: DispatchSemaphore
     let releaseGate: DispatchSemaphore
+    let wasCancelled = OSAllocatedUnfairLock(initialState: false)
 
     init(midpointEntries: Int, midPointReached: DispatchSemaphore, releaseGate: DispatchSemaphore) {
         self.midpointEntries = midpointEntries
@@ -234,17 +407,26 @@ private final class GatedProgressBackend: TrashBackend, @unchecked Sendable {
 
     func trashBatch(
         _ urls: [URL],
+        isCancelled: @escaping @Sendable () -> Bool,
         onProgress: @escaping @Sendable (TrashProgressUpdate) -> Void,
         onItemFinished: @escaping @Sendable (Int, TrashOutcome) -> Void
     ) -> [TrashOutcome] {
         var outcomes: [TrashOutcome] = []
         for (index, url) in urls.enumerated() {
+            if isCancelled() {
+                wasCancelled.withLock { $0 = true }
+                break
+            }
             if index == 1 {
                 midPointReached.signal()
                 releaseGate.wait()
             } else if urls.count == 1 {
                 midPointReached.signal()
                 releaseGate.wait()
+            }
+            if isCancelled() {
+                wasCancelled.withLock { $0 = true }
+                break
             }
             let outcome = TrashOutcome(originalURL: url, result: .success)
             outcomes.append(outcome)
@@ -258,5 +440,24 @@ private final class GatedProgressBackend: TrashBackend, @unchecked Sendable {
             ))
         }
         return outcomes
+    }
+}
+
+/// Test backend that pauses each specific path on its own `(started, release)` semaphore pair.
+private final class PerPathGatedBackend: TrashBackend, @unchecked Sendable {
+    let gates: [String: (started: DispatchSemaphore, release: DispatchSemaphore)]
+    let requestedPaths = OSAllocatedUnfairLock(initialState: [String]())
+
+    init(gates: [String: (started: DispatchSemaphore, release: DispatchSemaphore)]) {
+        self.gates = gates
+    }
+
+    func trash(_ url: URL) -> TrashOutcome {
+        requestedPaths.withLock { $0.append(url.path) }
+        if let pair = gates[url.path] {
+            pair.started.signal()
+            pair.release.wait()
+        }
+        return TrashOutcome(originalURL: url, result: .success)
     }
 }

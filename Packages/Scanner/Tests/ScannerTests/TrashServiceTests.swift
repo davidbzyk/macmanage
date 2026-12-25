@@ -50,9 +50,97 @@ struct TrashServiceTests {
         #expect(finishedItems.map(\.0) == [0, 1, 2])
         #expect(finishedItems.map(\.1) == [true, false, true])
         #expect(progressUpdates.count == 3)
+        #expect(progressUpdates.allSatisfy { $0.entriesRemoved == nil })
         #expect(progressUpdates.last?.completedTargets == 3)
         #expect(progressUpdates.last?.totalTargets == 3)
         #expect(finalOutcomes.map(\.originalURL) == [url("/a"), url("/b"), url("/c")])
+    }
+
+    @Test("trash(_:) returns full outcomes even if the awaiting task is cancelled mid-delete")
+    func trashSurvivesTaskCancellation() async {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let backend = GatedCancelBackend(started: started, release: release)
+        let service = TrashService(backend: backend)
+        let urls = [url("/a"), url("/b")]
+
+        let task = Task { await service.trash(urls) }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                started.wait()
+                cont.resume()
+            }
+        }
+        task.cancel()
+        release.signal()
+
+        let outcomes = await task.value
+        #expect(outcomes.map(\.originalURL) == urls)
+        #expect(outcomes.map(\.isSuccess) == [true, true])
+        #expect(!backend.observedCancellation.withLock { $0 })
+    }
+
+    @Test("Terminating trashStream signals cooperative cancellation and omits finished")
+    func trashStreamCancelsCooperatively() async {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let backend = GatedCancelBackend(started: started, release: release)
+        let service = TrashService(backend: backend)
+        let urls = [url("/a"), url("/b"), url("/c")]
+
+        var finishedItems: [Int] = []
+        var sawFinished = false
+        for await event in service.trashStream(urls) {
+            switch event {
+            case .itemFinished(let index, _):
+                finishedItems.append(index)
+            case .progress:
+                continue
+            case .finished:
+                sawFinished = true
+            }
+            if !finishedItems.isEmpty { break }
+        }
+        // Breaking out of `for await` drops the stream iterator and fires `onTermination` before
+        // we release the backend thread to check `isCancelled()`.
+        release.signal()
+
+        // Wait briefly for the backend thread to finish observing cancellation.
+        for _ in 0..<40 {
+            if backend.done.withLock({ $0 }) { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+
+        #expect(finishedItems == [0])
+        #expect(!sawFinished)
+        #expect(backend.observedCancellation.withLock { $0 })
+        #expect(backend.processedURLs.withLock { $0 } == [url("/a")])
+    }
+
+    @Test("Default TrashBackend.trashBatch omits entry counts and stops on cancellation")
+    func defaultBatchFallbackHonorsCancellation() {
+        let backend = MockTrashBackend()
+        backend.programmedResponses[url("/a")] = .failure(reason: .permissionDenied, localizedDescription: "denied")
+        backend.programmedResponses[url("/b")] = .success
+        backend.programmedResponses[url("/c")] = .success
+
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let updates = OSAllocatedUnfairLock(initialState: [TrashProgressUpdate]())
+        let outcomes = backend.trashBatch(
+            [url("/a"), url("/b"), url("/c")],
+            isCancelled: { cancelled.withLock { $0 } },
+            onProgress: { update in updates.withLock { $0.append(update) } },
+            onItemFinished: { index, _ in
+                if index == 0 { cancelled.withLock { $0 = true } }
+            }
+        )
+
+        let recorded = updates.withLock { $0 }
+        #expect(outcomes.count == 1)
+        #expect(!outcomes[0].isSuccess)
+        #expect(recorded.count == 1)
+        #expect(recorded[0].entriesRemoved == nil)
+        #expect(recorded[0].completedTargets == 1)
     }
 }
 
@@ -126,7 +214,9 @@ struct LiveDeleteBackendTests {
         let recorded = updates.withLock { $0 }
         #expect(!recorded.isEmpty)
         for pair in zip(recorded, recorded.dropFirst()) {
-            #expect(pair.0.entriesRemoved <= pair.1.entriesRemoved)
+            let prev = try #require(pair.0.entriesRemoved)
+            let next = try #require(pair.1.entriesRemoved)
+            #expect(prev <= next)
         }
         #expect(recorded.last?.entriesRemoved == expectedEntries)
         #expect(recorded.last?.completedTargets == 1)
@@ -310,6 +400,59 @@ struct LiveDeleteBackendTests {
         }
         #expect(reason == .refused)
     }
+
+    @Test("A symlink pointing to a guarded home is unlinked itself while home stays untouched")
+    func symlinkLeafToProtectedHomeDoesNotFollowTarget() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("realhomes/alice")
+        let keep = home.appendingPathComponent("keep.txt")
+        try write(keep)
+        let link = root.appendingPathComponent("link-to-home")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: home)
+
+        let outcome = LiveDeleteBackend(home: home.path).trash(link)
+
+        #expect(outcome.isSuccess)
+        #expect(!FileManager.default.fileExists(atPath: link.path))
+        #expect(FileManager.default.fileExists(atPath: keep.path))
+    }
+
+    @Test("isMountPoint detects cross-device mounts and root-like self-mounts")
+    func isMountPointDetection() {
+        #expect(LiveDeleteBackend.isMountPoint(targetDev: 2, targetIno: 100, parentDev: 1, parentIno: 50))
+        #expect(LiveDeleteBackend.isMountPoint(targetDev: 1, targetIno: 2, parentDev: 1, parentIno: 2))
+        #expect(!LiveDeleteBackend.isMountPoint(targetDev: 1, targetIno: 100, parentDev: 1, parentIno: 50))
+    }
+
+    @Test("LiveDeleteBackend honors cooperative cancellation without leaking descriptors")
+    func liveDeleteCooperativeCancellation() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var targets: [URL] = []
+        for d in 0..<12 {
+            let dir = root.appendingPathComponent("dir_\(d)")
+            for f in 0..<25 {
+                try write(dir.appendingPathComponent("sub/file_\(f).txt"))
+            }
+            targets.append(dir)
+        }
+
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let outcomes = LiveDeleteBackend(workerCount: 4, progressIntervalMillis: 0).trashBatch(
+            targets,
+            isCancelled: { cancelled.withLock { $0 } },
+            onProgress: { _ in cancelled.withLock { $0 = true } },
+            onItemFinished: { _, _ in cancelled.withLock { $0 = true } }
+        )
+
+        #expect(outcomes.count == targets.count)
+        #expect(cancelled.withLock { $0 })
+        // Subsequent deletes still work cleanly (no wedged locks or exhausted FDs).
+        let followUp = root.appendingPathComponent("followup.txt")
+        try write(followUp)
+        #expect(LiveDeleteBackend().trash(followUp).isSuccess)
+    }
 }
 
 // MARK: - Helpers
@@ -340,5 +483,54 @@ final class MockTrashBackend: TrashBackend, @unchecked Sendable {
             originalURL: url,
             result: programmedResponses[url] ?? .failure(reason: .other, localizedDescription: "no programmed response")
         )
+    }
+}
+
+/// Backend that finishes item 0, signals `started`, waits on `release`, and checks `isCancelled`.
+private final class GatedCancelBackend: TrashBackend, @unchecked Sendable {
+    let started: DispatchSemaphore
+    let release: DispatchSemaphore
+    let observedCancellation = OSAllocatedUnfairLock(initialState: false)
+    let processedURLs = OSAllocatedUnfairLock(initialState: [URL]())
+    let done = OSAllocatedUnfairLock(initialState: false)
+
+    init(started: DispatchSemaphore, release: DispatchSemaphore) {
+        self.started = started
+        self.release = release
+    }
+
+    func trash(_ url: URL) -> TrashOutcome {
+        TrashOutcome(originalURL: url, result: .success)
+    }
+
+    func trashBatch(
+        _ urls: [URL],
+        isCancelled: @escaping @Sendable () -> Bool,
+        onProgress: @escaping @Sendable (TrashProgressUpdate) -> Void,
+        onItemFinished: @escaping @Sendable (Int, TrashOutcome) -> Void
+    ) -> [TrashOutcome] {
+        defer { done.withLock { $0 = true } }
+        var outcomes: [TrashOutcome] = []
+        for (index, url) in urls.enumerated() {
+            if isCancelled() {
+                observedCancellation.withLock { $0 = true }
+                break
+            }
+            let outcome = TrashOutcome(originalURL: url, result: .success)
+            outcomes.append(outcome)
+            processedURLs.withLock { $0.append(url) }
+            onItemFinished(index, outcome)
+            onProgress(TrashProgressUpdate(
+                entriesRemoved: index + 1,
+                completedTargets: index + 1,
+                totalTargets: urls.count,
+                currentPath: url.path
+            ))
+            if index == 0 {
+                started.signal()
+                release.wait()
+            }
+        }
+        return outcomes
     }
 }

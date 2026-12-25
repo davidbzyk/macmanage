@@ -45,8 +45,10 @@ public enum TrashFailureReason: Sendable, Equatable {
 
 /// Live progress snapshot emitted during a delete batch.
 public struct TrashProgressUpdate: Sendable, Equatable {
-    /// Total filesystem entries (files, symlinks, folders) removed so far across the batch.
-    public let entriesRemoved: Int
+    /// Total filesystem entries (files, symlinks, folders) removed so far across the batch, or
+    /// `nil` when the backend only tracks top-level target completion and cannot establish entry
+    /// counts.
+    public let entriesRemoved: Int?
     /// Top-level requested targets finished so far (whether succeeded or failed).
     public let completedTargets: Int
     /// Total top-level targets in the batch.
@@ -55,7 +57,7 @@ public struct TrashProgressUpdate: Sendable, Equatable {
     public let currentPath: String
 
     public init(
-        entriesRemoved: Int,
+        entriesRemoved: Int?,
         completedTargets: Int,
         totalTargets: Int,
         currentPath: String
